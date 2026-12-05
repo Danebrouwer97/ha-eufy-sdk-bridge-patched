@@ -1,8 +1,9 @@
 # eufy-sdk bridge (patched)
 
 A local copy of the official [eufy-sdk bridge](https://github.com/mega-yfue/ha-eufy-sdk-addon) Home
-Assistant app, with two patches on top: **push-to-talk through a camera's speaker** and **door event
-recordings** (the station's event list, each event's picture and its video). It runs instead of the official
+Assistant app, with patches on top: **push-to-talk through a camera's speaker**, **door event recordings** (the
+station's event list, each event's picture and its video), and the `deviceStatus` name that keeps two
+cameras' Connectivity sensors. It runs instead of the official
 app, not beside it.
 
 Live sound from the cameras was the first half of the original patch. The official bridge has it since 0.8.0
@@ -23,8 +24,8 @@ list over several days.
 
 ## What it changes
 
-All changes are in the bridge (`/app` in the image). The file is `runtime.patch`: the two patches in
-`../patches/` minus their tests.
+All changes are in the bridge (`/app` in the image). The file is `runtime.patch`: the patches in `../patches/`
+minus their tests.
 
 | Change | What it does |
 |---|---|
@@ -32,8 +33,9 @@ All changes are in the bridge (`/app` in the image). The file is `runtime.patch`
 | `src/config.mjs` | `BRIDGE_TALK_ALLOW` lists who may talk; the default is loopback and the Supervisor network `172.30.32.0/23`. The bridge's HTTP has no auth, and LAN devices must not be able to speak through the door. |
 | `src/station-events.mjs`, new | `GET /events/<serial>?days=7`: the camera's recorded events from its station's database (newest first: start, end, length, ring/person/motion). `GET /event-thumb/<serial>/<id>`: each event's picture (cached, newest 300 per camera). `GET /event-video/<serial>/<id>`: its video as an mp4 with range requests (cached, newest 30), downloaded from the station with its keyframes decrypted (eufy-sdk issue #385), so no cipher key or owner account is needed. |
 | `src/http-routes.mjs`, `server.mjs` | Wire the routes in. |
+| `src/device-view.mjs` | Reports param 1131 as `deviceStatus` where a model's own property table leaves it unnamed (`unknown_1131` on a T8210C doorbell and a T8W11C indoor camera under eufy-sdk 0.6.0). The integration only creates a device's Connectivity sensor when `deviceStatus` is present, so without this those two cameras lose it. |
 
-The bridge's test suite passes with the patches: 408 tests, 11 of them new.
+The bridge's test suite passes with the patches: 410 tests, 13 of them new.
 
 ### Why talk-back doesn't go through go2rtc
 

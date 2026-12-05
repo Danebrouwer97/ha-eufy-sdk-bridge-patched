@@ -1,7 +1,7 @@
-From 907360152bc63a47324e834a0ebea3f911ddbeaf Mon Sep 17 00:00:00 2001
+From 0926bf45cf44d91df8bf0904fb6218c1bc56098a Mon Sep 17 00:00:00 2001
 From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 15:06:29 +0000
-Subject: [PATCH 2/2] Door event recordings: list, pictures and video from the
+Subject: [PATCH 2/3] Door event recordings: list, pictures and video from the
  station
 
 GET /events/<sn>?days=7 lists a camera's recorded events (newest first:

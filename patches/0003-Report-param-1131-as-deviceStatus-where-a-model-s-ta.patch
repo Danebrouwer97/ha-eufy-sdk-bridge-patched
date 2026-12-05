@@ -1,0 +1,79 @@
+From d036d48079c6e71afc72be0acc7dc795b8c20e15 Mon Sep 17 00:00:00 2001
+From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:21:26 +0000
+Subject: [PATCH 3/3] Report param 1131 as deviceStatus where a model's table
+ leaves it unnamed
+
+eufy-sdk 0.6.0 reads a device's params through its model's own table. The
+T8210C doorbell's and T8W11C indoor camera's tables don't name param 1131,
+so it arrives as unknown_1131, and the ha-eufy-sdk integration (0.8.0),
+which only creates a device's Online (Connectivity) sensor when
+state.deviceStatus is present, drops that sensor for them. The SDK's
+general table names 1131 deviceStatus; the bridge now reports it under that
+name too when the model's table doesn't. The raw key stays.
+---
+ src/device-view.mjs               |  4 ++++
+ test/device-status-alias.test.mjs | 39 +++++++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+)
+ create mode 100644 test/device-status-alias.test.mjs
+
+diff --git a/src/device-view.mjs b/src/device-view.mjs
+index a15180b..791b4ed 100644
+--- a/src/device-view.mjs
++++ b/src/device-view.mjs
+@@ -91,6 +91,10 @@ export function createDeviceView(ctx) {
+   function propertyState(dev) {
+     const out = {};
+     for (const [name, pv] of Object.entries(dev.getProperties())) out[name] = pv.value;
++    // Param 1131 is deviceStatus in the SDK's general table, but some models' own tables leave it unnamed
++    // (T8210C, T8W11C: `unknown_1131`). Report it under its name too, so a host keying on
++    // `state.deviceStatus` (the integration's Online sensor) still sees it. The raw key stays.
++    if (out.deviceStatus === undefined && out.unknown_1131 != null) out.deviceStatus = Boolean(out.unknown_1131);
+     return out;
+   }
+ 
+diff --git a/test/device-status-alias.test.mjs b/test/device-status-alias.test.mjs
+new file mode 100644
+index 0000000..e54a1d4
+--- /dev/null
++++ b/test/device-status-alias.test.mjs
+@@ -0,0 +1,39 @@
++// deviceStatus (param 1131) under its general name where a model's own property table leaves it unnamed.
++//
++// eufy-sdk 0.6.0 reads a device's params through its model's table. Where that table doesn't name param 1131,
++// the value arrives as `unknown_1131` (a T8210C doorbell, a T8W11C indoor camera), and a host that keys on
++// `state.deviceStatus` (the integration's Online sensor) loses it. The general table names 1131 deviceStatus.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++
++import { createDeviceView } from "../src/device-view.mjs";
++
++function view(properties) {
++  const eufy = {
++    async getDevice(sn) {
++      return {
++        describe: () => ({ sn, name: sn, model: "T8210C", codec: "camera", capabilities: ["camera", "video"] }),
++        getProperties: () => properties,
++      };
++    },
++    getP2pSessions: () => new Map(),
++  };
++  return createDeviceView({ eufy, state: { streaming: new Set() } });
++}
++
++test("an unnamed param 1131 is also reported as deviceStatus", async () => {
++  const on = await view({ unknown_1131: { value: 1 } }).describeDevice("CAM10000");
++  assert.equal(on.state.deviceStatus, true);
++  assert.equal(on.state.unknown_1131, 1, "the raw value stays where it was");
++  const off = await view({ unknown_1131: { value: 0 } }).describeDevice("CAM10000");
++  assert.equal(off.state.deviceStatus, false);
++});
++
++test("a model table that names deviceStatus itself wins, and a device without 1131 gets none", async () => {
++  const named = await view({ deviceStatus: { value: true }, unknown_1131: { value: 0 } }).describeDevice("CAM10000");
++  assert.equal(named.state.deviceStatus, true);
++  const none = await view({ battery: { value: 60 } }).describeDevice("CAM10000");
++  assert.ok(!("deviceStatus" in none.state));
++  const unset = await view({ unknown_1131: { value: undefined } }).describeDevice("CAM10000");
++  assert.ok(!("deviceStatus" in unset.state));
++});

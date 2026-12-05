@@ -32,6 +32,21 @@ index 0db2166..8f50720 100644
      // Cloud poll interval (ms). Unset → the SDK default (600000 = 10 min). Changeable live via the
      // config.set WS command. 0 disables polling.
      pollMs: env.EUFY_POLL_MS ? Number(env.EUFY_POLL_MS) : undefined,
+diff --git a/src/device-view.mjs b/src/device-view.mjs
+index a15180b..791b4ed 100644
+--- a/src/device-view.mjs
++++ b/src/device-view.mjs
+@@ -91,6 +91,10 @@ export function createDeviceView(ctx) {
+   function propertyState(dev) {
+     const out = {};
+     for (const [name, pv] of Object.entries(dev.getProperties())) out[name] = pv.value;
++    // Param 1131 is deviceStatus in the SDK's general table, but some models' own tables leave it unnamed
++    // (T8210C, T8W11C: `unknown_1131`). Report it under its name too, so a host keying on
++    // `state.deviceStatus` (the integration's Online sensor) still sees it. The raw key stays.
++    if (out.deviceStatus === undefined && out.unknown_1131 != null) out.deviceStatus = Boolean(out.unknown_1131);
+     return out;
+   }
+ 
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
 index 653f20b..d471911 100644
 --- a/src/http-routes.mjs

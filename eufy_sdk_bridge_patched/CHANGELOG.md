@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0-audio.2
+
+- The Connectivity sensors of a T8210C doorbell and a T8W11C indoor camera are back. eufy-sdk 0.6.0 reads
+  their param 1131 (deviceStatus) as `unknown_1131`, since their model tables don't name it, and the
+  integration (0.8.0) only creates a device's Online sensor when `deviceStatus` is present. The bridge now also
+  reports it as `deviceStatus` when a model's table leaves it unnamed (`src/device-view.mjs`, third patch).
+
 ## 0.9.0-audio.1
 
 - Rebuilt on the official eufy-sdk bridge app 0.9.0 (bridge 0.8.0, eufy-sdk 0.6.0). Its own changes come with it:

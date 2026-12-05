@@ -95,7 +95,7 @@ fi
 echo "::group::Build the app image on $IMAGE:$official"
 docker build --pull --build-arg "BUILD_FROM=$IMAGE:$official" -t eufy-sdk-bridge-patched:test "$APP"
 docker run --rm --entrypoint sh eufy-sdk-bridge-patched:test -c \
-  'test -f /app/src/talkback-route.mjs && test -f /app/src/station-events.mjs && grep -q talkAllow /app/src/config.mjs && grep -q station-events /app/server.mjs'
+  'test -f /app/src/talkback-route.mjs && test -f /app/src/station-events.mjs && grep -q talkAllow /app/src/config.mjs && grep -q station-events /app/server.mjs && grep -q unknown_1131 /app/src/device-view.mjs'
 echo "::endgroup::"
 
 out status "$([ "$MODE" = check ] && echo updated || echo verified)"

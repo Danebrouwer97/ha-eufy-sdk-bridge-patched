@@ -26,7 +26,8 @@ once a release includes them.
 | `eufy_sdk_bridge_patched/` | The app. `Dockerfile` builds FROM the official app image and applies `runtime.patch`; `config.yaml` is generated from the official one. |
 | `patches/0001-Push-to-talk-…patch` | Push-to-talk (`/talk`, `BRIDGE_TALK_ALLOW`), tests included. |
 | `patches/0002-Door-event-recordings-…patch` | Door event recordings (`/events`, `/event-thumb`, `/event-video`), tests included. |
-| | The patches apply in order with `git am` on the official bridge; `runtime.patch` is the two of them minus tests. They're what goes upstream. |
+| `patches/0003-Report-param-1131-…patch` | Param 1131 as `deviceStatus` where a model's table leaves it unnamed, so the integration keeps those cameras' Connectivity sensors. Tests included. |
+| | The patches apply in order with `git am` on the official bridge; `runtime.patch` is all of them minus tests. They're what goes upstream. |
 | `scripts/check-upstream.sh` | Checks the official app for a new version, applies the patches to its bridge, runs the bridge's tests and builds the app. |
 | `scripts/make-app-config.py` | Writes the app's `config.yaml` from the official one. |
 | `.github/workflows/check-upstream.yml` | Runs the check daily. It opens a pull request when an update passes, and an issue when it doesn't. |
