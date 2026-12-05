@@ -29,8 +29,8 @@ def main(src: str, official_version: str, out: str) -> None:
     rep(r"^slug: .*$", "slug: eufy_sdk_bridge_patched")
     rep(
         r"^description: .*$",
-        f"description: The official eufy-sdk bridge {official_version} plus live camera sound and "
-        "push-to-talk. See the README.",
+        f"description: The official eufy-sdk bridge {official_version} plus push-to-talk and door event "
+        "recordings. See the README.",
     )
     rep(r"^url: .*$", f'url: "{REPO}"')
     # Drop the prebuilt image (and the comment block above it) so Home Assistant builds the Dockerfile.

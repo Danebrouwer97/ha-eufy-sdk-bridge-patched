@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0-audio.1
+
+- Rebuilt on the official eufy-sdk bridge app 0.9.0 (bridge 0.8.0, eufy-sdk 0.6.0). Its own changes come with it:
+  more honest availability, instant live view for battery cameras, the new `transcode_h264`, `transcode_width`
+  and `local_event_refresh` options, and more (see the official changelog).
+- Live camera audio is no longer patched: the official bridge serves `/audio/<serial>` itself and adds it to each
+  go2rtc stream, re-encoded to Opus for WebRTC.
+- Push-to-talk (`/talk/<serial>`, `BRIDGE_TALK_ALLOW`) and door event recordings (`/events`, `/event-thumb`,
+  `/event-video`) are ported as before. The recordings module is now `src/station-events.mjs`, since the
+  official bridge has a `recordings.mjs` of its own (HomeBase 3, current day). Both patches now have tests: 408
+  pass.
+
 ## 0.8.2-audio.2
 
 - Door event recordings: `GET /events/<serial>?days=7` lists a camera's recorded events (newest first: start,

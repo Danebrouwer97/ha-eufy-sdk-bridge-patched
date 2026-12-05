@@ -2,8 +2,9 @@
 # Compare this app with the official eufy-sdk bridge app, and test the patch against it.
 #
 #   check-upstream.sh check    If the official app has a newer version than build.yaml pins: apply the
-#                              patch to that version's bridge source, run the bridge's tests, build the
-#                              app image on it, and update this repo's files (app folder + patches/).
+#                              patches (patches/*.patch, in order) to that version's bridge source, run the
+#                              bridge's tests, build the app image on it, and update this repo's files (app
+#                              folder + patches/).
 #                              Does nothing when already up to date.
 #   check-upstream.sh verify   Do the same tests and build for the version already pinned, changing no
 #                              files. Run on every push, so a hand edit can't break the app unnoticed.
@@ -15,7 +16,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 APP=$ROOT/eufy_sdk_bridge_patched
-PATCH=$ROOT/patches/0001-live-audio-and-push-to-talk.patch
+PATCHES=$ROOT/patches
 RAW=https://raw.githubusercontent.com/mega-yfue/ha-eufy-sdk-addon
 BRIDGE_GIT=https://github.com/mega-yfue/ha-eufy-sdk-bridge.git
 IMAGE=ghcr.io/mega-yfue/addon-eufy-sdk-bridge
@@ -54,9 +55,13 @@ case "$MODE" in
 esac
 [ -n "$official" ] && [ -n "$bridge" ] || { echo "couldn't read the official versions" >&2; exit 1; }
 
-echo "::group::Apply the patch to bridge $bridge"
+echo "::group::Apply the patches to bridge $bridge"
 git clone -q --depth 1 --branch "$bridge" "$BRIDGE_GIT" "$WORK/bridge"
-git -C "$WORK/bridge" -c user.name=ci -c user.email=ci@localhost am --3way --keep-cr "$PATCH"
+base=$(git -C "$WORK/bridge" rev-parse HEAD)
+shopt -s nullglob
+series=("$PATCHES"/*.patch)
+[ ${#series[@]} -gt 0 ] || { echo "no patches in $PATCHES" >&2; exit 1; }
+git -C "$WORK/bridge" -c user.name=ci -c user.email=ci@localhost am --3way --keep-cr "${series[@]}"
 echo "::endgroup::"
 
 echo "::group::Run the bridge's tests with the patch"
@@ -65,9 +70,10 @@ echo "::endgroup::"
 
 if [ "$MODE" = check ]; then
   echo "::group::Update the app to $official"
-  # The patch as it now applies to the new bridge (author and message kept from the original).
-  git -C "$WORK/bridge" format-patch -1 --stdout --no-signature > "$PATCH"
-  git -C "$WORK/bridge" diff HEAD~1 -- . ':!test' > "$APP/runtime.patch"
+  # The patches as they now apply to the new bridge (authors and messages kept from the originals).
+  rm -f "$PATCHES"/*.patch
+  git -C "$WORK/bridge" format-patch -q --no-signature -o "$PATCHES" "$base"..HEAD
+  git -C "$WORK/bridge" diff "$base" HEAD -- . ':!test' > "$APP/runtime.patch"
   python3 "$ROOT/scripts/make-app-config.py" "$WORK/config.yaml" "$official" "$APP/config.yaml"
   for f in translations/en.yaml icon.png logo.png; do
     curl -fsSL "$RAW/main/eufy_sdk_bridge/$f" -o "$APP/$f"
@@ -89,8 +95,8 @@ fi
 echo "::group::Build the app image on $IMAGE:$official"
 docker build --pull --build-arg "BUILD_FROM=$IMAGE:$official" -t eufy-sdk-bridge-patched:test "$APP"
 docker run --rm --entrypoint sh eufy-sdk-bridge-patched:test -c \
-  'test -f /app/src/live-audio.mjs && test -f /app/src/talkback-route.mjs && grep -q eufy_audio /app/go2rtc-config.mjs && test -f /app/src/recordings.mjs'
+  'test -f /app/src/talkback-route.mjs && test -f /app/src/station-events.mjs && grep -q talkAllow /app/src/config.mjs && grep -q station-events /app/server.mjs'
 echo "::endgroup::"
 
 out status "$([ "$MODE" = check ] && echo updated || echo verified)"
-echo "OK: the patch applies to bridge $bridge, its tests pass, and the app builds on $IMAGE:$official."
+echo "OK: the patches apply to bridge $bridge, its tests pass, and the app builds on $IMAGE:$official."

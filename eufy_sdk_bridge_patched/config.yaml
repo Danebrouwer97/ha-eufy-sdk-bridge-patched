@@ -2,9 +2,9 @@
 # Only name, version, slug, description, url and the removed `image:` differ. Don't edit by hand.
 # https://developers.home-assistant.io/docs/add-ons/configuration#add-on-configuration
 name: eufy-sdk bridge (patched)
-version: "0.8.2-audio.2"
+version: "0.9.0-audio.1"
 slug: eufy_sdk_bridge_patched
-description: The official eufy-sdk bridge 0.8.2 plus live camera sound and push-to-talk. See the README.
+description: The official eufy-sdk bridge 0.9.0 plus push-to-talk and door event recordings. See the README.
 url: "https://github.com/Danebrouwer97/ha-eufy-sdk-bridge-patched"
 # Built by Home Assistant from the Dockerfile here (official image + runtime.patch).
 # Keep in sync with what the bridge publishes: amd64 + arm64 only (node:24-alpine has no armv7 base).
@@ -45,6 +45,7 @@ options:
   debug: false
   debug_p2p: false
   go2rtc_enable: true
+  local_event_refresh: true
   # ── Anker Solix (optional; a SEPARATE Anker account from eufy) ──────────────────────────────────
   # Leave email + password empty to keep Solix OFF. Fill BOTH to add the Solarbank / smart-meter
   # entities. The rest mirror the bridge defaults, so leaving them is a no-op.
@@ -68,6 +69,12 @@ schema:
   # so a watched battery stream drops every ~55s and the reconnect wakes the camera again. Raise it
   # (e.g. 180000) to keep a watched stream up. Mains cameras ignore it.
   stream_battery_budget_ms: "int(1,)?"
+  # Serials of cameras whose live video go2rtc converts to H.264 instead of copying, comma-separated. For
+  # H.265 cameras (a SoloCam S340; a camera with "High compression encoding" on), which do not play over
+  # WebRTC in Chrome nor at all in a Raspberry Pi's Chromium. Costs a CPU encode while someone watches.
+  transcode_h264: "str?"
+  # Width a converted camera is scaled to (height follows). Empty = bridge default (1280); 0 keeps its size.
+  transcode_width: "int(0,)?"
   # After a live-stream open FAILS, refuse to reopen that camera for this long (ms), doubling per failure
   # up to 5 min, so go2rtc's retries get a fast 503 instead of waking the radio. Empty = bridge default
   # (30000); 0 disables.
@@ -90,6 +97,10 @@ schema:
   # Run the bundled go2rtc process. Turn OFF if you run go2rtc as a separate container/service
   # on the same host (ports 8554/1984), so the bundled one does not clash with it.
   go2rtc_enable: bool
+  # Refresh the "Last event" cover + face names from HomeBase/local storage over P2P. Turn OFF for a
+  # camera with no readable local storage (e.g. a standalone mains Floodlight, no HomeBase): those
+  # queries return nothing yet hammer the camera with ~26 P2P requests per detection. See bridge #139.
+  local_event_refresh: bool
   # Anker Solix account (separate from eufy). Fill BOTH email + password to enable Solix; empty = off.
   solix_email: "str?"
   solix_password: "password?"

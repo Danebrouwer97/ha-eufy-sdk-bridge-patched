@@ -1,0 +1,459 @@
+From 54733ff56ac4a65b7a2644a64243e1a6247f7d13 Mon Sep 17 00:00:00 2001
+From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:04:36 +0000
+Subject: [PATCH 1/2] Push-to-talk through a camera's speaker
+
+/talk/<sn> takes a streamed POST of PCM (s16le 16 kHz or A-law 8 kHz),
+encodes it to AAC-LC with ffmpeg and plays it through the camera's talkback.
+It needs a live view (an open /stream), so a stray request can't wake a
+battery camera, and only answers BRIDGE_TALK_ALLOW (default: loopback and
+the Supervisor network), since the bridge's HTTP has no auth.
+
+Live audio itself (/audio, the go2rtc source) is upstream since 0.8.0; this
+adds only the other direction.
+---
+ src/config.mjs         |   3 +
+ src/http-routes.mjs    |  19 +++++
+ src/talkback-route.mjs | 183 ++++++++++++++++++++++++++++++++++++++++
+ test/talkback.test.mjs | 184 +++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 389 insertions(+)
+ create mode 100644 src/talkback-route.mjs
+ create mode 100644 test/talkback.test.mjs
+
+diff --git a/src/config.mjs b/src/config.mjs
+index 0db2166..8f50720 100644
+--- a/src/config.mjs
++++ b/src/config.mjs
+@@ -96,6 +96,9 @@ export function loadConfig(env = process.env) {
+     go2rtcRtspPort: positiveInt(env.GO2RTC_RTSP_PORT) ?? 8554,
+     go2rtcWebrtcPort: positiveInt(env.GO2RTC_WEBRTC_PORT) ?? 8555,
+     selfHost: env.BRIDGE_SELF_HOST || "127.0.0.1",
++    // Who may talk through a camera's speaker (/talk): comma-separated CIDRs. Default: loopback and the
++    // Home Assistant Supervisor network. The bridge's HTTP has no auth, so keep this narrow.
++    talkAllow: env.BRIDGE_TALK_ALLOW || "127.0.0.0/8,::1/128,172.30.32.0/23",
+     // Cloud poll interval (ms). Unset → the SDK default (600000 = 10 min). Changeable live via the
+     // config.set WS command. 0 disables polling.
+     pollMs: env.EUFY_POLL_MS ? Number(env.EUFY_POLL_MS) : undefined,
+diff --git a/src/http-routes.mjs b/src/http-routes.mjs
+index 653f20b..1d29980 100644
+--- a/src/http-routes.mjs
++++ b/src/http-routes.mjs
+@@ -10,6 +10,7 @@ import { liveFeedOpener } from "./live-feed.mjs";
+ import { loadPrimer, startPrimer } from "./stream-primer.mjs";
+ import { PLACEHOLDER_CODEC, PLACEHOLDER_KEYFRAME } from "./stream-placeholder.mjs";
+ import { openAdts, isNoLiveAudio, isNoAudioEvidence, ADTS_CONTENT_TYPE } from "./live-audio.mjs";
++import { serveTalk, addressMatcher } from "./talkback-route.mjs";
+ import {
+   loadAudioFormat,
+   saveAudioFormat,
+@@ -103,6 +104,9 @@ export function createHttpHandler(ctx) {
+   // A failed session is never reused, but it is not dropped under a request still streaming on it:
+   // such a lease is dropped once its last feed ends (see cleanup).
+   const dropWhenIdle = new WeakSet();
++  /** The stream client of an open /stream (or /audio) for this camera, or undefined when nobody is watching it. */
++  const watchedLease = (sn) => openFeeds.get(sn)?.values().next().value?.lease;
++  const talkAllowed = addressMatcher(cfg?.talkAllow);
+ 
+   /** The persisted image when it was written after `since` and differs from `jpeg`, else undefined. */
+   async function diskCopyNewerThan(file, since, jpeg) {
+@@ -744,6 +748,21 @@ export function createHttpHandler(ctx) {
+       }
+     }
+ 
++    // Push-to-talk through the camera's speaker (see talkback-route.mjs).
++    if (kind === "talk" && sn) {
++      return serveTalk({
++        req,
++        res,
++        sn,
++        url,
++        watchedLease: () => watchedLease(sn),
++        allowed: talkAllowed,
++        reply: (code, body) => (res.headersSent ? res.end() : json(res, code, body)),
++        log: ctx.eventLog,
++        ...(ctx.spawnTalkEncoder ? { spawnEncoder: ctx.spawnTalkEncoder } : {}), // tests: no real ffmpeg
++      });
++    }
++
+     return json(res, 404, { error: "not found" });
+   };
+ }
+diff --git a/src/talkback-route.mjs b/src/talkback-route.mjs
+new file mode 100644
+index 0000000..0fe695d
+--- /dev/null
++++ b/src/talkback-route.mjs
+@@ -0,0 +1,183 @@
++// /talk/<sn>: speak through a camera's speaker. One POST (or PUT) is one push-to-talk: the body streams raw
++// PCM while the person talks, and the talk ends when the body does.
++//
++// The SDK's talkback wants AAC-LC 16 kHz mono in ADTS frames (or raw AAC-ELD units on some models). The
++// body is encoded with the bundled ffmpeg, so a caller can send what a browser microphone gives it:
++//   ?format=s16le (default) — 16-bit little-endian PCM, 16 kHz mono
++//   ?format=alaw            — G.711 A-law, 8 kHz mono (what RTP/WebRTC backchannels carry)
++//
++// Talking only works while someone is watching: it needs a /stream open for the camera, and never opens a
++// session itself, so a stray request can't wake a battery camera. The bridge's HTTP has no auth, and this
++// route plays sound at the door, so it only answers callers from the allowed networks (BRIDGE_TALK_ALLOW;
++// by default loopback and the Home Assistant Supervisor network, where Home Assistant reaches add-ons).
++import { spawn } from "node:child_process";
++import net from "node:net";
++
++export const TALK_IDLE_MS = 5_000; // a body that goes quiet this long ends the talk
++export const TALK_MAX_MS = 5 * 60_000; // hard cap on one talk
++export const DEFAULT_TALK_ALLOW = "127.0.0.0/8,::1/128,172.30.32.0/23";
++
++const INPUT = {
++  s16le: ["-f", "s16le", "-ar", "16000", "-ac", "1"],
++  alaw: ["-f", "alaw", "-ar", "8000", "-ac", "1"],
++};
++
++/** ffmpeg turning the body's PCM into AAC-LC 16 kHz mono ADTS, one frame per packet, flushed as it goes. */
++export function spawnAacEncoder(format) {
++  return spawn(
++    "ffmpeg",
++    [
++      "-hide_banner",
++      "-loglevel",
++      "error",
++      "-fflags",
++      "nobuffer",
++      ...INPUT[format],
++      "-i",
++      "pipe:0",
++      "-ar",
++      "16000",
++      "-ac",
++      "1",
++      "-c:a",
++      "aac",
++      "-b:a",
++      "32k",
++      "-f",
++      "adts",
++      "-flush_packets",
++      "1",
++      "pipe:1",
++    ],
++    { stdio: ["pipe", "pipe", "pipe"] },
++  );
++}
++
++/** A matcher for a comma-separated list of CIDRs (IPv4 and IPv6). IPv4-mapped IPv6 addresses match as IPv4. */
++export function addressMatcher(list = DEFAULT_TALK_ALLOW) {
++  const block = new net.BlockList();
++  for (const raw of String(list)
++    .split(",")
++    .map((s) => s.trim())
++    .filter(Boolean)) {
++    const [addr, bits] = raw.split("/");
++    const type = net.isIPv6(addr) ? "ipv6" : "ipv4";
++    if (bits == null) block.addAddress(addr, type);
++    else block.addSubnet(addr, Number(bits), type);
++  }
++  return (ip) => {
++    if (!ip) return false;
++    const v4 = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
++    return net.isIPv4(v4) ? block.check(v4, "ipv4") : block.check(ip, "ipv6");
++  };
++}
++
++/**
++ * Serve one /talk request.
++ *
++ * @param {object} o
++ * @param {import("node:http").IncomingMessage} o.req
++ * @param {import("node:http").ServerResponse} o.res
++ * @param {string} o.sn
++ * @param {() => Promise<any> | undefined} o.watchedLease the stream client of an open /stream for this camera
++ * @param {(ip: string) => boolean} o.allowed
++ * @param {(status: number, body: object) => void} o.reply sends the JSON answer
++ * @param {(format: string) => import("node:child_process").ChildProcess} [o.spawnEncoder]
++ * @param {(msg: string) => void} [o.log]
++ */
++export async function serveTalk({
++  req,
++  res,
++  sn,
++  url,
++  watchedLease,
++  allowed,
++  reply,
++  spawnEncoder = spawnAacEncoder,
++  log = () => {},
++  idleMs = TALK_IDLE_MS,
++  maxMs = TALK_MAX_MS,
++}) {
++  const drainAnd = (status, body) => {
++    req.resume(); // read and discard whatever was sent, so the caller sees the answer instead of a reset
++    reply(status, body);
++  };
++  const ip = req.socket?.remoteAddress ?? "";
++  if (!allowed(ip)) {
++    log(`/talk ${sn} refused for ${ip}: not on BRIDGE_TALK_ALLOW`);
++    return drainAnd(403, { error: "talk is only accepted from the allowed networks (BRIDGE_TALK_ALLOW)" });
++  }
++  if (req.method !== "POST" && req.method !== "PUT") return drainAnd(405, { error: "POST the audio" });
++  const format = url.searchParams.get("format") ?? "s16le";
++  if (!INPUT[format]) return drainAnd(400, { error: `format must be one of ${Object.keys(INPUT).join(", ")}` });
++  const lease = watchedLease();
++  if (!lease) return drainAnd(409, { error: "talk only works during a live view; no /stream is open for this camera" });
++
++  let talk;
++  try {
++    const client = await lease;
++    const cam = (await client.getDevice(sn)).camera?.();
++    if (!cam?.talkback) return drainAnd(404, { error: "this camera has no talkback" });
++    talk = await cam.talkback();
++  } catch (e) {
++    return drainAnd(502, { error: String(e?.message ?? e) });
++  }
++  if (talk.codec !== "aac-lc") {
++    void talk.stop();
++    return drainAnd(415, { error: `this camera's speaker plays ${talk.codec}, which the bridge can't encode` });
++  }
++  log(`/talk ${sn} started (${format}) from ${ip}`);
++
++  const enc = spawnEncoder(format);
++  const errors = [];
++  let bytes = 0;
++  let finished = false;
++  let idleTimer;
++  const maxTimer = setTimeout(() => stop("the talk reached its time limit"), maxMs);
++  const touch = () => {
++    clearTimeout(idleTimer);
++    idleTimer = setTimeout(() => stop("no audio for a while"), idleMs);
++  };
++  touch();
++  talk.on("error", (e) => errors.push(String(e?.message ?? e)));
++  enc.stderr?.on("data", (d) => errors.push(String(d).trim()));
++  enc.stdout.pipe(talk.writable()); // ends the talk's input when ffmpeg exits, after its last frame
++
++  function stop(reason) {
++    if (finished) return;
++    finished = true;
++    clearTimeout(idleTimer);
++    clearTimeout(maxTimer);
++    enc.stdin.end();
++    // Let the last queued frames play, but don't wait on a device that never finishes.
++    let ended = false;
++    const hardStop = setTimeout(() => done(), 3_000);
++    const done = () => {
++      if (ended) return;
++      ended = true;
++      clearTimeout(hardStop);
++      void talk.stop();
++      log(`/talk ${sn} ended (${reason}; ${bytes} bytes${errors.length ? `; ${errors.slice(-1)[0]}` : ""})`);
++      if (!res.headersSent && !res.destroyed) reply(200, { ok: true, bytes, reason, errors: errors.slice(-3) });
++    };
++    talk.once("finished", done);
++    talk.once("stop", done);
++    enc.once("exit", () => setTimeout(() => !talk.pending && done(), 200));
++  }
++
++  req.on("data", (chunk) => {
++    if (finished) return;
++    bytes += chunk.length;
++    touch();
++    if (!enc.stdin.write(chunk)) {
++      req.pause();
++      enc.stdin.once("drain", () => req.resume());
++    }
++  });
++  req.on("end", () => stop("the caller finished"));
++  req.on("close", () => stop("the caller left"));
++  enc.on("error", (e) => {
++    errors.push(String(e?.message ?? e));
++    stop("the encoder failed");
++  });
++}
+diff --git a/test/talkback.test.mjs b/test/talkback.test.mjs
+new file mode 100644
+index 0000000..1f80ad0
+--- /dev/null
++++ b/test/talkback.test.mjs
+@@ -0,0 +1,184 @@
++// /talk/<sn> (talkback-route.mjs) over a real loopback HTTP connection against a fake camera.
++//
++// - Talk only works during a live view: with no /stream open it never touches the camera, so a stray request
++//   can't wake a battery camera.
++// - It plays only for callers on BRIDGE_TALK_ALLOW, since the bridge's HTTP has no auth.
++// - The body goes through the encoder into the camera's talkback, and the talk is closed afterwards.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import http from "node:http";
++import { EventEmitter } from "node:events";
++import { PassThrough, Writable } from "node:stream";
++
++import { loadConfig } from "../src/config.mjs";
++import { createState } from "../src/state.mjs";
++import { addressMatcher, DEFAULT_TALK_ALLOW } from "../src/talkback-route.mjs";
++
++process.env.BRIDGE_STREAM_CONSUMER_LOG_MS = "0"; // no real HTTP at :1984 from the consumer probe
++const { createHttpHandler } = await import("../src/http-routes.mjs");
++
++async function until(cond, what) {
++  for (let i = 0; i < 300; i++) {
++    if (cond()) return;
++    await new Promise((r) => setTimeout(r, 10));
++  }
++  assert.fail(`timed out waiting for: ${what}`);
++}
++
++function fakeTalk(codec = "aac-lc") {
++  const h = new EventEmitter();
++  h.codec = codec;
++  h.pending = 0;
++  h.received = [];
++  h.stopped = 0;
++  h.writable = () =>
++    new Writable({
++      write(chunk, _enc, cb) {
++        h.received.push(chunk);
++        cb();
++      },
++      final(cb) {
++        cb();
++        setImmediate(() => h.emit("finished"));
++      },
++    });
++  h.stop = async () => {
++    if (h.stopped++) return;
++    h.emit("stop");
++  };
++  return h;
++}
++
++/** An identity "encoder": what goes into stdin comes out of stdout. */
++function fakeEncoder(t) {
++  return (format) => {
++    const child = new EventEmitter();
++    child.format = format;
++    child.stdin = new PassThrough();
++    child.stdout = new PassThrough();
++    child.stdin.pipe(child.stdout);
++    child.stdout.on("end", () => setImmediate(() => child.emit("exit", 0)));
++    t.encoders.push(child);
++    return child;
++  };
++}
++
++async function setup({ talkAllow } = {}) {
++  const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw", STREAM_INSTANT_START: "0" });
++  if (talkAllow) config.cfg.talkAllow = talkAllow;
++  const state = createState();
++  state.flags.ready = true;
++  const t = { state, feeds: [], talks: [], encoders: [], talkCodec: "aac-lc" };
++  const camera = {
++    views: () => [0],
++    openReadable: async () => {
++      const feed = new PassThrough();
++      t.feeds.push(feed);
++      return feed;
++    },
++    talkback: async () => {
++      const h = fakeTalk(t.talkCodec);
++      t.talks.push(h);
++      return h;
++    },
++  };
++  const ctx = {
++    ...config,
++    state,
++    eventImageDir: undefined,
++    eventLog: () => {},
++    broadcast: () => {},
++    noteStreamOpened: () => {},
++    noteStreamFailure: () => {},
++    streamBackoffMs: () => 0,
++    dropStreamClient: () => {},
++    streamClientFor: async () => ({ getDevice: async () => ({ camera: () => camera }) }),
++    spawnTalkEncoder: fakeEncoder(t),
++  };
++  const handler = createHttpHandler(ctx);
++  const server = http.createServer((req, res) => void handler(req, res));
++  await new Promise((r) => server.listen(0, "127.0.0.1", r));
++  t.port = server.address().port;
++  t.close = () => {
++    server.closeAllConnections();
++    return new Promise((r) => server.close(r));
++  };
++  return t;
++}
++
++/** Open /stream/CAM1 (the live view talk needs) and wait until its first video arrives: only then is it open. */
++async function watch(t) {
++  http.get({ host: "127.0.0.1", port: t.port, path: "/stream/CAM1" }).on("error", () => {});
++  await until(() => t.feeds.length === 1, "video feed open");
++  t.feeds[0].write(Buffer.from([0, 0, 0, 1, 0x65, 0x88]));
++  await until(() => t.state.streaming.has("CAM1"), "the camera counts as streaming");
++}
++
++/** POST `chunks` (written one by one) to a path; resolves with status and parsed JSON. */
++function post(t, path, chunks) {
++  return new Promise((resolve, reject) => {
++    const req = http.request({ host: "127.0.0.1", port: t.port, path, method: "POST" }, (res) => {
++      let body = "";
++      res.on("data", (c) => (body += c));
++      res.on("end", () => resolve({ status: res.statusCode, body: body ? JSON.parse(body) : undefined }));
++    });
++    req.on("error", reject);
++    for (const c of chunks) req.write(c);
++    req.end();
++  });
++}
++
++test("talk feeds the body through the encoder into the camera's talkback", async () => {
++  const t = await setup();
++  try {
++    await watch(t);
++    const r = await post(t, "/talk/CAM1", [Buffer.alloc(3200, 1), Buffer.alloc(3200, 2)]);
++    assert.equal(r.status, 200);
++    assert.equal(r.body.ok, true);
++    assert.equal(r.body.bytes, 6400);
++    assert.equal(t.encoders[0].format, "s16le");
++    assert.equal(Buffer.concat(t.talks[0].received).length, 6400);
++    assert.ok(t.talks[0].stopped >= 1, "the talk is closed afterwards");
++    t.feeds[0].end();
++  } finally {
++    await t.close();
++  }
++});
++
++test("talk is refused without a live view, for an unknown format, and for a speaker it can't encode for", async () => {
++  const t = await setup();
++  try {
++    assert.equal((await post(t, "/talk/CAM1", [Buffer.alloc(10)])).status, 409);
++    assert.equal(t.feeds.length + t.talks.length, 0, "the camera is never opened without a live view");
++    await watch(t);
++    assert.equal((await post(t, "/talk/CAM1?format=mp3", [Buffer.alloc(10)])).status, 400);
++    t.talkCodec = "aac-eld";
++    assert.equal((await post(t, "/talk/CAM1", [Buffer.alloc(10)])).status, 415);
++    assert.equal(t.talks[0].stopped, 1, "the refused talk is closed");
++    t.feeds[0].end();
++  } finally {
++    await t.close();
++  }
++});
++
++test("talk is refused for callers outside BRIDGE_TALK_ALLOW", async () => {
++  const t = await setup({ talkAllow: "10.0.0.0/8" });
++  try {
++    await watch(t);
++    assert.equal((await post(t, "/talk/CAM1", [Buffer.alloc(10)])).status, 403);
++    assert.equal(t.talks.length, 0, "the camera's speaker is never opened");
++    t.feeds[0].end();
++  } finally {
++    await t.close();
++  }
++});
++
++test("the default allow list covers loopback and the Supervisor network, not the LAN", () => {
++  const ok = addressMatcher(DEFAULT_TALK_ALLOW);
++  for (const ip of ["127.0.0.1", "::1", "::ffff:127.0.0.1", "172.30.32.1", "172.30.33.5"]) assert.ok(ok(ip), ip);
++  for (const ip of ["192.168.1.50", "10.0.0.2", "172.30.34.1", "::ffff:192.168.1.2", ""]) assert.ok(!ok(ip), ip);
++});
++
++test("BRIDGE_TALK_ALLOW defaults to the same list", () => {
++  assert.equal(loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw" }).cfg.talkAllow, DEFAULT_TALK_ALLOW);
++});

@@ -1,8 +1,8 @@
 # Keeps the patched app in step with the official eufy-sdk bridge app.
 #
-# Daily (and on demand): if the official app has a new version, apply the patch to that version's bridge,
+# Daily (and on demand): if the official app has a new version, apply the patches to that version's bridge,
 # run the bridge's tests, build the app image on it, and open a pull request with the update. Merging it
-# makes Home Assistant offer the update. If the patch no longer applies or a test fails, open an issue
+# makes Home Assistant offer the update. If a patch no longer applies or a test fails, open an issue
 # instead (GitHub emails the repo owner), and leave the app as it is.
 #
 # On every push and pull request: run the same tests and build for the version already pinned.
@@ -36,8 +36,11 @@ jobs:
         with:
           node-version: 24
 
-      - name: Compare with the official app and test the patch
+      - name: Compare with the official app and test the patches
         id: run
+        # `shell: bash` runs with -o pipefail: without it the step took tee's exit status, so a patch that no
+        # longer applied passed as green and no issue was opened (official app 0.9.0, December 2026).
+        shell: bash
         run: |
           case "${{ github.event_name }}" in
             schedule|workflow_dispatch) mode=check ;;
@@ -67,9 +70,9 @@ jobs:
             --title "Update to the official eufy-sdk bridge app $OFFICIAL" \
             --body "The official eufy-sdk bridge app is now **$OFFICIAL** (bridge $BRIDGE).
 
-          The patch applied to bridge $BRIDGE, all of the bridge's tests passed with it, and the app image built on \`ghcr.io/mega-yfue/addon-eufy-sdk-bridge:$OFFICIAL\`.
+          The patches applied to bridge $BRIDGE, all of the bridge's tests passed with them, and the app image built on \`ghcr.io/mega-yfue/addon-eufy-sdk-bridge:$OFFICIAL\`.
 
-          This updates the app folder (version, base image, config copied from the official app) and the patch. Merge it, then press **Update** on the app in Home Assistant.
+          This updates the app folder (version, base image, config copied from the official app) and the patches. Merge it, then press **Update** on the app in Home Assistant.
 
           Official changes: https://github.com/mega-yfue/ha-eufy-sdk-addon/blob/main/eufy_sdk_bridge/CHANGELOG.md"
 
@@ -81,7 +84,7 @@ jobs:
           BRIDGE: ${{ steps.run.outputs.bridge }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          title="The patch doesn't work with the official app ${OFFICIAL:-(unknown version)}"
+          title="The patches don't work with the official app ${OFFICIAL:-(unknown version)}"
           body="The daily check failed for the official eufy-sdk bridge app ${OFFICIAL:-?} (bridge ${BRIDGE:-?}). Home Assistant keeps running the current version.
 
           Log: $RUN_URL

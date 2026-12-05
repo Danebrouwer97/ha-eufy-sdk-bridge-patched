@@ -1,42 +1,39 @@
 # eufy-sdk bridge (patched)
 
 A local copy of the official [eufy-sdk bridge](https://github.com/mega-yfue/ha-eufy-sdk-addon) Home
-Assistant app, with one patch on top: **live sound from the cameras, and push-to-talk through the
-doorbell's speaker.** It runs instead of the official app, not beside it.
+Assistant app, with two patches on top: **push-to-talk through a camera's speaker** and **door event
+recordings** (the station's event list, each event's picture and its video). It runs instead of the official
+app, not beside it.
 
-## Why the patch exists
+Live sound from the cameras was the first half of the original patch. The official bridge has it since 0.8.0
+(app 0.9.0): `/audio/<serial>` as a second go2rtc source, re-encoded to Opus for WebRTC. So it's no longer
+patched here.
 
-The doorbell's live view in Home Assistant had no sound, and there was no way to talk to whoever was
-at the door, although the eufy app can do both.
+## Why the patches exist
 
-The eufy library inside the bridge
-([@mega-yfue/eufy-sdk](https://www.npmjs.com/package/@mega-yfue/eufy-sdk)) already supports both
-directions:
+**Push-to-talk.** There was no way to talk to whoever was at the door from Home Assistant, although the eufy
+app can. The eufy library inside the bridge
+([@mega-yfue/eufy-sdk](https://www.npmjs.com/package/@mega-yfue/eufy-sdk)) has `talkback()`, which sends AAC
+audio to the camera's speaker, but the bridge has no route that takes audio *to* a camera.
 
-- Its live stream delivers the camera's microphone audio, as AAC-LC or G.711 frames.
-- Its `talkback()` sends AAC audio to the camera's speaker.
-
-The bridge just never connects either one. Its `/stream` feed is raw H.264 video only, and go2rtc is
-told to copy the video (`#video=copy`), so the audio is dropped before Home Assistant ever sees it.
-There is also no route that takes audio *to* a camera.
-
-The patch adds the two missing links. It's written to go upstream: tests included, no behaviour change
-for anyone who turns it off.
+**Door event recordings.** The eufy app lists a doorbell's recorded events with a picture each and plays
+them. The official bridge's `/recordings` (0.8.0) covers a HomeBase 3's recordings of the current day only, by
+name, without pictures or kinds. A Chime T8020 holding a T8210 doorbell's events needs the station's own event
+list over several days.
 
 ## What it changes
 
-All changes are in the bridge (`/app` in the image). The file is `runtime.patch`, the same change as
-`../patches/0001-live-audio-and-push-to-talk.patch` minus its tests.
+All changes are in the bridge (`/app` in the image). The file is `runtime.patch`: the two patches in
+`../patches/` minus their tests.
 
 | Change | What it does |
 |---|---|
-| `src/live-audio.mjs`, new | `GET /audio/<serial>`: the camera's live audio. AAC-LC passes through as ADTS, and A-law gets a streaming WAV header. It only plays alongside an open `/stream`, never wakes a camera, and stops when the camera's last `/stream` ends, so it can't keep a battery doorbell awake. |
-| `go2rtc-config.mjs` | Each camera's go2rtc stream lists the audio feed as a second source, converted to Opus (`#audio=opus`), so WebRTC viewers hear the camera. |
-| `src/talkback-route.mjs`, new | `POST /talk/<serial>?format=s16le\|alaw`: plays the streamed body through the camera's speaker. It encodes with ffmpeg to AAC-LC 16 kHz and only works during a live view. |
-| `src/config.mjs` | `BRIDGE_LIVE_AUDIO=0` turns the audio source off. `BRIDGE_TALK_ALLOW` lists who may talk; the default is loopback and the Supervisor network `172.30.32.0/23`. The bridge's HTTP has no auth, and LAN devices must not be able to speak through the door. |
-| `src/http-routes.mjs` | Wires the two routes in, and stops a camera's audio when its last `/stream` closes. |
+| `src/talkback-route.mjs`, new | `POST /talk/<serial>?format=s16le\|alaw`: plays the streamed body through the camera's speaker. It encodes with ffmpeg to AAC-LC 16 kHz and only works during a live view (an open `/stream`), so it never wakes a camera. |
+| `src/config.mjs` | `BRIDGE_TALK_ALLOW` lists who may talk; the default is loopback and the Supervisor network `172.30.32.0/23`. The bridge's HTTP has no auth, and LAN devices must not be able to speak through the door. |
+| `src/station-events.mjs`, new | `GET /events/<serial>?days=7`: the camera's recorded events from its station's database (newest first: start, end, length, ring/person/motion). `GET /event-thumb/<serial>/<id>`: each event's picture (cached, newest 300 per camera). `GET /event-video/<serial>/<id>`: its video as an mp4 with range requests (cached, newest 30), downloaded from the station with its keyframes decrypted (eufy-sdk issue #385), so no cipher key or owner account is needed. |
+| `src/http-routes.mjs`, `server.mjs` | Wire the routes in. |
 
-The bridge's test suite passes with the patch: 232 tests, 8 of them new.
+The bridge's test suite passes with the patches: 408 tests, 11 of them new.
 
 ### Why talk-back doesn't go through go2rtc
 
@@ -45,22 +42,23 @@ tested with 1.9.9: the bridge's RTSP server never offers the backchannel track. 
 go2rtc pulls the bridge over RTSP, so a browser's microphone can't reach the bridge that way.
 
 Instead, a small Home Assistant integration (`eufy_talk`, kept in the owner's home-setup project) takes microphone audio over
-Home Assistant's websocket and streams it to `/talk`. A Talk button in a dashboard page sends it.
+Home Assistant's websocket and streams it to `/talk`. A Talk button in a dashboard page sends it. The same
+integration serves the door event list, pictures and videos to the dashboard.
 
 ## Updating when the official app updates
 
 A GitHub workflow in this repository (`.github/workflows/check-upstream.yml`) checks the official app
-every day. When there's a new version, it applies the patch to that version's bridge, runs the bridge's
+every day. When there's a new version, it applies the patches to that version's bridge, runs the bridge's
 tests, builds this app on it, and opens a pull request with the update. Merging the pull request makes
 Home Assistant offer the update for this app.
 
-If the patch no longer applies or a test fails, it opens an issue instead, and Home Assistant keeps
+If a patch no longer applies or a test fails, it opens an issue instead, and Home Assistant keeps
 running the current version.
 
-## When the change lands upstream
+## When the changes land upstream
 
-A pull request to [ha-eufy-sdk-bridge](https://github.com/mega-yfue/ha-eufy-sdk-bridge) is planned.
-Once a released version includes it:
+Pull requests to [ha-eufy-sdk-bridge](https://github.com/mega-yfue/ha-eufy-sdk-bridge) are planned.
+Once a released version includes both:
 
 1. Stop this app and set it not to start on boot.
 2. Install and start the official app.

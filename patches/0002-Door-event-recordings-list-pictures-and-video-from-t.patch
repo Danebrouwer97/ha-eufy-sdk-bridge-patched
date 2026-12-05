@@ -1,30 +1,58 @@
-diff -ruN a/server.mjs b/server.mjs
---- a/server.mjs	2026-11-22 01:48:10
-+++ b/server.mjs	2026-11-22 01:48:49
-@@ -29,6 +29,7 @@
- import { createBoot } from "./src/boot.mjs";
+From 907360152bc63a47324e834a0ebea3f911ddbeaf Mon Sep 17 00:00:00 2001
+From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:06:29 +0000
+Subject: [PATCH 2/2] Door event recordings: list, pictures and video from the
+ station
+
+GET /events/<sn>?days=7 lists a camera's recorded events (newest first:
+start, end, length, ring/person/motion) from its station's own database;
+GET /event-thumb/<sn>/<id> serves each event's picture (cached, newest 300
+per camera); GET /event-video/<sn>/<id> serves its video as an mp4 with range
+requests (cached, newest 30). The video is downloaded from the station and
+its keyframes decrypted with the key derived from the code in the download
+answer (eufy-sdk issue #385), so no cipher key or owner account is needed.
+Verified on a Chime T8020 with a T8210 doorbell.
+
+This is not recordings.mjs (/recordings): that lists a HomeBase 3's
+recordings of the current day by name.
+---
+ server.mjs                   |   2 +
+ src/http-routes.mjs          |  49 +++++
+ src/station-events.mjs       | 381 +++++++++++++++++++++++++++++++++++
+ test/station-events.test.mjs | 186 +++++++++++++++++
+ 4 files changed, 618 insertions(+)
+ create mode 100644 src/station-events.mjs
+ create mode 100644 test/station-events.test.mjs
+
+diff --git a/server.mjs b/server.mjs
+index be4b20c..65b27b6 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -34,6 +34,7 @@ import { createBoot } from "./src/boot.mjs";
  import { createSolix } from "./src/solix.mjs";
  import { createClips } from "./src/clip.mjs";
-+import { createRecordings } from "./src/recordings.mjs";
+ import { createRecordings } from "./src/recordings.mjs";
++import { createStationEvents } from "./src/station-events.mjs";
+ import { createRecordingArchive } from "./src/recording-archive.mjs";
  import { createHttpHandler } from "./src/http-routes.mjs";
  import { createWsServer } from "./src/ws-server.mjs";
- import { closeStreamClients } from "./streams.mjs";
-@@ -71,6 +72,7 @@
-   createBoot(ctx),
+@@ -84,6 +85,7 @@ Object.assign(
    createSolix(ctx),
    createClips(ctx),
-+  createRecordings(ctx),
+   createRecordings(ctx),
++  createStationEvents(ctx),
+   createRecordingArchive(ctx),
  );
  
- const httpServer = http.createServer(createHttpHandler(ctx));
-diff -ruN a/src/http-routes.mjs b/src/http-routes.mjs
---- a/src/http-routes.mjs	2026-11-22 01:48:10
-+++ b/src/http-routes.mjs	2026-11-22 01:58:11
-@@ -312,6 +312,45 @@
+diff --git a/src/http-routes.mjs b/src/http-routes.mjs
+index 1d29980..d471911 100644
+--- a/src/http-routes.mjs
++++ b/src/http-routes.mjs
+@@ -460,6 +460,55 @@ export function createHttpHandler(ctx) {
+       }
      }
  
-     // The recording a HomeBase 2 stored for this camera's latest detection, as an mp4 (see clip.mjs).
-+    // A camera's recorded events (newest first) and each event's picture, from its station (see recordings.mjs).
++    // A camera's recorded events (newest first) and each event's picture, from its station (see station-events.mjs).
 +    if (kind === "events" && sn) {
 +      const r = (await ctx.listEvents?.(sn, {
 +        days: Number(url.searchParams.get("days")) || 7,
@@ -33,13 +61,23 @@ diff -ruN a/src/http-routes.mjs b/src/http-routes.mjs
 +      return json(res, r.status, r.status === 200 ? { events: r.events } : { error: r.error });
 +    }
 +    if (kind === "event-thumb" && sn) {
-+      const r = (await ctx.eventThumb?.(sn, url.pathname.split("/")[3])) ?? { status: 404, error: "events unavailable" };
++      const r = (await ctx.eventThumb?.(sn, url.pathname.split("/")[3])) ?? {
++        status: 404,
++        error: "events unavailable",
++      };
 +      if (!r.jpeg) return json(res, r.status ?? 404, { error: r.error ?? "no image" });
-+      res.writeHead(200, { "content-type": "image/jpeg", "content-length": r.jpeg.length, "cache-control": "max-age=86400" });
++      res.writeHead(200, {
++        "content-type": "image/jpeg",
++        "content-length": r.jpeg.length,
++        "cache-control": "max-age=86400",
++      });
 +      return res.end(r.jpeg);
 +    }
 +    if (kind === "event-video" && sn) {
-+      const r = (await ctx.eventVideo?.(sn, url.pathname.split("/")[3])) ?? { status: 404, error: "events unavailable" };
++      const r = (await ctx.eventVideo?.(sn, url.pathname.split("/")[3])) ?? {
++        status: 404,
++        error: "events unavailable",
++      };
 +      if (!r.file) return json(res, r.status ?? 404, { error: r.error ?? "no video" });
 +      const size = (await fs.promises.stat(r.file)).size;
 +      const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
@@ -63,13 +101,15 @@ diff -ruN a/src/http-routes.mjs b/src/http-routes.mjs
 +      });
 +      return fs.createReadStream(r.file, { start, end }).pipe(res);
 +    }
+     // The recording a HomeBase 2 stored for this camera's latest detection, as an mp4 (see clip.mjs).
      if (kind === "clip" && sn) {
        const clip = (await ctx.clipFor?.(sn)) ?? { status: 404, error: "clips unavailable" };
-       if (!clip.mp4) {
-diff -ruN a/src/recordings.mjs b/src/recordings.mjs
---- a/src/recordings.mjs	1970-01-01 01:00:00
-+++ b/src/recordings.mjs	2026-11-22 02:19:33
-@@ -0,0 +1,352 @@
+diff --git a/src/station-events.mjs b/src/station-events.mjs
+new file mode 100644
+index 0000000..9bbed9f
+--- /dev/null
++++ b/src/station-events.mjs
+@@ -0,0 +1,381 @@
 +// /events/<sn>, /event-thumb/<sn>/<recordId> and /event-video/<sn>/<recordId>: a camera's recorded events, each
 +// event's picture and its video. The list and pictures are read from
 +// the station's own database over P2P, the way the eufy app lists them. `history_record_info` is queried with
@@ -86,6 +126,10 @@ diff -ruN a/src/recordings.mjs b/src/recordings.mjs
 +//
 +// Every station read goes through the warmup's DB lock (ctx.withDbLock), so it never overlaps the "Last event"
 +// refreshes, which share the session's one dbChunk/image stream.
++//
++// Not the same as recordings.mjs (/recordings, /recording): that lists a HomeBase 3's recordings of the current
++// day by name. This covers any station that keeps the eufy app's event list (verified on a Chime T8020), over
++// several days, with each event's kind (ring, person, motion) and picture.
 +import fs from "node:fs";
 +import path from "node:path";
 +import { normalizePushImage, getImageKey } from "@mega-yfue/eufy-sdk";
@@ -101,7 +145,8 @@ diff -ruN a/src/recordings.mjs b/src/recordings.mjs
 +const ERROR_OPEN_FILE_FAIL = -111;
 +
 +/** yyyyMMdd in the bridge's local time (the station's rows are in its own local time too). */
-+const ymd = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
++const ymd = (d) =>
++  `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
 +
 +/** "ring", "person" or "motion" for a row and its crop-picture companion (best effort; raw fields are kept). */
 +export function eventKind(rec, crop) {
@@ -135,8 +180,18 @@ diff -ruN a/src/recordings.mjs b/src/recordings.mjs
 +        accountId,
 +        channel,
 +        innerCmd: 10017,
-+        query: { count, start_date: startDate, end_date: endDate, start_time: "0", event_type: 0, ai_type: 0,
-+          storage_cloud: -1, trigger_type: 0, detection_type: 0, flag: 0 },
++        query: {
++          count,
++          start_date: startDate,
++          end_date: endDate,
++          start_time: "0",
++          event_type: 0,
++          ai_type: 0,
++          storage_cloud: -1,
++          trigger_type: 0,
++          detection_type: 0,
++          flag: 0,
++        },
 +      });
 +      for (let i = 0; i < 15 && !reply; i++) await sleep(200);
 +    }
@@ -167,7 +222,7 @@ diff -ruN a/src/recordings.mjs b/src/recordings.mjs
 +  return { recs, crops };
 +}
 +
-+export function createRecordings(ctx) {
++export function createStationEvents(ctx) {
 +  const { eufy, eventImageDir } = ctx;
 +  const thumbRoot = path.join(eventImageDir, "event-thumbs");
 +  const lists = new Map(); // `${sn}:${days}:${count}` -> { at, events }
@@ -326,7 +381,9 @@ diff -ruN a/src/recordings.mjs b/src/recordings.mjs
 +  async function downloadRecording(st, filePath) {
 +    const { session, accountId, channel } = st;
 +    const media = new Set([channel, 100 + channel]);
-+    let reply, finished = false, last = 0;
++    let reply,
++      finished = false,
++      last = 0;
 +    const frames = [];
 +    const onData = (f) => {
 +      if (f.commandId === 1024 && f.channel === 0 && f.raw) reply = Buffer.from(f.raw);
@@ -393,42 +450,236 @@ diff -ruN a/src/recordings.mjs b/src/recordings.mjs
 +    if (fs.existsSync(file)) return { file };
 +    const k = `${sn}/${id}`;
 +    if (!building.has(k)) {
-+      building.set(k, (async () => {
-+        let filePath = videoPaths.get(sn)?.get(String(id));
-+        if (!filePath) {
-+          const listed = await listEvents(sn, { days: 31, count: 100 });
-+          if (listed.status !== 200) return listed;
-+          filePath = videoPaths.get(sn)?.get(String(id));
-+        }
-+        if (!filePath) return { status: 404, error: "no such event" };
-+        const st = await stationFor(sn);
-+        if (!st.session) return st;
-+        const previous = downloads.get(st.stationSn) ?? Promise.resolve();
-+        const run = previous.then(() => downloadRecording(st, filePath), () => downloadRecording(st, filePath));
-+        downloads.set(st.stationSn, run.then(() => undefined, () => undefined));
-+        const rec = await run;
-+        if (!rec.video) {
-+          ctx.eventLog?.(`/event-video ${sn} ${id} → ${rec.status} ${rec.error}`);
-+          return rec;
-+        }
-+        await fs.promises.mkdir(dir, { recursive: true });
-+        await muxMp4(rec, file);
-+        void prune(dir, VIDEO_KEEP, ".mp4");
-+        return { file };
-+      })().finally(() => building.delete(k)));
++      building.set(
++        k,
++        (async () => {
++          let filePath = videoPaths.get(sn)?.get(String(id));
++          if (!filePath) {
++            const listed = await listEvents(sn, { days: 31, count: 100 });
++            if (listed.status !== 200) return listed;
++            filePath = videoPaths.get(sn)?.get(String(id));
++          }
++          if (!filePath) return { status: 404, error: "no such event" };
++          const st = await stationFor(sn);
++          if (!st.session) return st;
++          const previous = downloads.get(st.stationSn) ?? Promise.resolve();
++          const run = previous.then(
++            () => downloadRecording(st, filePath),
++            () => downloadRecording(st, filePath),
++          );
++          downloads.set(
++            st.stationSn,
++            run.then(
++              () => undefined,
++              () => undefined,
++            ),
++          );
++          const rec = await run;
++          if (!rec.video) {
++            ctx.eventLog?.(`/event-video ${sn} ${id} → ${rec.status} ${rec.error}`);
++            return rec;
++          }
++          await fs.promises.mkdir(dir, { recursive: true });
++          await muxMp4(rec, file);
++          void prune(dir, VIDEO_KEEP, ".mp4");
++          return { file };
++        })().finally(() => building.delete(k)),
++      );
 +    }
 +    return building.get(k);
 +  }
 +
 +  return { listEvents, eventThumb, eventVideo };
 +}
-diff -ruN a/src/warmup.mjs b/src/warmup.mjs
---- a/src/warmup.mjs	2026-11-22 01:48:10
-+++ b/src/warmup.mjs	2026-11-22 01:48:49
-@@ -696,5 +696,6 @@
-     forceRefreshEventImage,
-     autoHealEventImage: localEventRefresh ? autoHealEventImage : noop,
-     latestTriggerType,
-+    withDbLock, // shared with recordings.mjs: its station reads must not overlap these
-   };
- }
+diff --git a/test/station-events.test.mjs b/test/station-events.test.mjs
+new file mode 100644
+index 0000000..39c2771
+--- /dev/null
++++ b/test/station-events.test.mjs
+@@ -0,0 +1,186 @@
++// station-events.mjs: a camera's recorded events from its station (/events, /event-thumb, /event-video).
++//
++// - Rows from the station's history_record_info become events, newest first, with their kind (ring, person,
++//   motion), and a station's rows for its other cameras are left out.
++// - A station that answers the query only in plaintext (signCode 0) is read that way.
++// - Bad serials and ids are refused before the station is asked.
++// - /event-video serves the cached mp4 with range requests (iOS won't play video without them).
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import http from "node:http";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { EventEmitter } from "node:events";
++
++import { loadConfig } from "../src/config.mjs";
++import { createState } from "../src/state.mjs";
++import { createStationEvents, eventKind, rowsOf, queryRecordsInTheClear } from "../src/station-events.mjs";
++
++process.env.BRIDGE_STREAM_CONSUMER_LOG_MS = "0";
++const { createHttpHandler } = await import("../src/http-routes.mjs");
++
++const row = (id, start, extra = {}) => ({
++  record_id: id,
++  device_sn: "T8210P0000000001",
++  start_time: start,
++  end_time: start.replace(/:(\d\d)$/, (_, s) => `:${String(Math.min(59, Number(s) + 20)).padStart(2, "0")}`),
++  thumb_path: `/media/thumb/${id}.jpg`,
++  storage_path: `/media/rec/${id}.dat`,
++  ...extra,
++});
++
++test("eventKind: a doorbell press is a ring, a crop with a person is a person, the rest motion", () => {
++  assert.equal(eventKind({ trigger_type: 8 }), "ring");
++  assert.equal(eventKind({ video_type: 1000 }), "ring");
++  assert.equal(eventKind({ trigger_type: 1 }, { detection_type: 2 }), "person");
++  assert.equal(eventKind({ trigger_type: 1 }, { person_id: 0 }), "person");
++  assert.equal(eventKind({ trigger_type: 1 }, { person_id: -1 }), "motion");
++  assert.equal(eventKind({ trigger_type: 1 }), "motion");
++});
++
++test("rowsOf: recordings newest first, crops by record id, rows without a start left out", () => {
++  const { recs, crops } = rowsOf([
++    {
++      table_name: "history_record_info",
++      payload: [row(1, "2026-12-01 10:00:00"), row(2, "2026-12-02 09:00:00"), { record_id: 3 }],
++    },
++    { table_name: "record_crop_picture_info", payload: [{ record_id: 2, detection_type: 2 }] },
++  ]);
++  assert.deepEqual(
++    recs.map((r) => r.record_id),
++    [2, 1],
++  );
++  assert.equal(crops.get(2).detection_type, 2);
++  assert.deepEqual(rowsOf(undefined), { recs: [], crops: new Map() });
++});
++
++test("queryRecordsInTheClear reads a plaintext reply, bare rows or grouped", async () => {
++  const session = new EventEmitter();
++  session.queryDatabase = (table, q) => {
++    assert.equal(table, "history_record_info");
++    assert.equal(q.innerCmd, 10017);
++    setImmediate(() =>
++      session.emit("data", {
++        commandId: 1306,
++        json: { table: "history_record_info", mIntRet: 0, data: JSON.stringify([row(5, "2026-12-03 08:00:00")]) },
++      }),
++    );
++  };
++  const groups = await queryRecordsInTheClear(session, {
++    accountId: "a",
++    startDate: "20261201",
++    endDate: "20261204",
++    count: 10,
++  });
++  assert.equal(groups[0].table_name, "history_record_info");
++  assert.equal(groups[0].payload[0].record_id, 5);
++});
++
++/** A bridge over a fake eufy whose station session answers the records query with `rows`. */
++async function setup(rows, { dir = fs.mkdtempSync(path.join(os.tmpdir(), "station-events-")) } = {}) {
++  const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw" });
++  const state = createState();
++  state.flags.ready = true;
++  const t = { queries: 0, dir };
++  const session = Object.assign(new EventEmitter(), {
++    isConnected: true,
++    queryRecordPage: async (range) => {
++      t.queries++;
++      t.range = range;
++      return [{ table_name: "history_record_info", payload: rows }];
++    },
++  });
++  const eufy = {
++    getDevices: async () => [
++      { sn: "T8210P0000000001", stationSn: "T8020P0000000001", raw: { device_channel: 0 } },
++      { sn: "T8020P0000000001", p2pDid: "DID", raw: { member: { admin_user_id: "admin" } } },
++    ],
++    getP2pSessions: () => new Map([["T8020P0000000001", session]]),
++  };
++  const ctx = { ...config, state, eufy, eventImageDir: dir, eventLog: () => {}, broadcast: () => {} };
++  Object.assign(ctx, createStationEvents(ctx));
++  t.ctx = ctx;
++  const handler = createHttpHandler(ctx);
++  const server = http.createServer((req, res) => void handler(req, res));
++  await new Promise((r) => server.listen(0, "127.0.0.1", r));
++  t.port = server.address().port;
++  t.close = () => {
++    server.closeAllConnections();
++    fs.rmSync(dir, { recursive: true, force: true });
++    return new Promise((r) => server.close(r));
++  };
++  return t;
++}
++
++function get(t, p, headers = {}) {
++  return new Promise((resolve, reject) => {
++    http
++      .get({ host: "127.0.0.1", port: t.port, path: p, headers }, (res) => {
++        const chunks = [];
++        res.on("data", (c) => chunks.push(c));
++        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
++      })
++      .on("error", reject);
++  });
++}
++
++test("/events lists the camera's events newest first, with kind, length and links, and caches the list", async () => {
++  const t = await setup([
++    row(10, "2026-12-04 18:00:00", { trigger_type: 8 }),
++    row(11, "2026-12-05 07:30:00"),
++    { ...row(12, "2026-12-05 08:00:00"), device_sn: "OTHER" },
++  ]);
++  try {
++    const r = await get(t, "/events/T8210P0000000001?days=3");
++    assert.equal(r.status, 200);
++    const { events } = JSON.parse(r.body);
++    assert.deepEqual(
++      events.map((e) => [e.id, e.kind, e.seconds]),
++      [
++        [11, "motion", 20],
++        [10, "ring", 20],
++      ],
++    );
++    assert.equal(events[0].thumb, "/event-thumb/T8210P0000000001/11");
++    assert.equal(events[0].video, "/event-video/T8210P0000000001/11");
++    assert.equal(t.range.accountId, "admin");
++    await get(t, "/events/T8210P0000000001?days=3");
++    assert.equal(t.queries, 1, "a second ask within the TTL comes from the cache");
++  } finally {
++    await t.close();
++  }
++});
++
++test("bad serials and ids are refused without asking the station", async () => {
++  const t = await setup([]);
++  try {
++    assert.equal((await get(t, "/events/bad-serial!")).status, 400);
++    assert.equal((await get(t, "/event-thumb/T8210P0000000001/abc")).status, 400);
++    assert.equal((await get(t, "/event-video/T8210P0000000001/1;rm")).status, 400);
++    assert.equal(t.queries, 0);
++  } finally {
++    await t.close();
++  }
++});
++
++test("/event-video serves the cached mp4 whole or by range", async () => {
++  const t = await setup([]);
++  try {
++    const dir = path.join(t.dir, "event-videos", "T8210P0000000001");
++    fs.mkdirSync(dir, { recursive: true });
++    fs.writeFileSync(path.join(dir, "7.mp4"), Buffer.from("0123456789"));
++    const whole = await get(t, "/event-video/T8210P0000000001/7");
++    assert.equal(whole.status, 200);
++    assert.equal(whole.headers["content-type"], "video/mp4");
++    assert.equal(whole.headers["accept-ranges"], "bytes");
++    assert.equal(whole.body.toString(), "0123456789");
++    const part = await get(t, "/event-video/T8210P0000000001/7", { range: "bytes=2-5" });
++    assert.equal(part.status, 206);
++    assert.equal(part.headers["content-range"], "bytes 2-5/10");
++    assert.equal(part.body.toString(), "2345");
++    assert.equal((await get(t, "/event-video/T8210P0000000001/7", { range: "bytes=20-" })).status, 416);
++  } finally {
++    await t.close();
++  }
++});
