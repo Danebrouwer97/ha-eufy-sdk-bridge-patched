@@ -3,7 +3,7 @@
 A Home Assistant app repository with one app: the official
 [eufy-sdk bridge](https://github.com/mega-yfue/ha-eufy-sdk-addon) plus **push-to-talk** and **door event
 recordings**. The app's [README](eufy_sdk_bridge_patched/README.md) explains why the patches exist and
-what they change. (Live camera sound was patched here until the official bridge added it in 0.8.0.)
+what they change; [HISTORY.md](HISTORY.md) has what changed when.
 
 This is a stopgap. The changes are meant for the official
 [ha-eufy-sdk-bridge](https://github.com/mega-yfue/ha-eufy-sdk-bridge), and this repository goes away

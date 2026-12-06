@@ -6,9 +6,8 @@ station's event list, each event's picture and its video), and the `deviceStatus
 cameras' Connectivity sensors. It runs instead of the official
 app, not beside it.
 
-Live sound from the cameras was the first half of the original patch. The official bridge has it since 0.8.0
-(app 0.9.0): `/audio/<serial>` as a second go2rtc source, re-encoded to Opus for WebRTC. So it's no longer
-patched here.
+Live sound from the cameras isn't patched: the official bridge has it since 0.8.0 (app 0.9.0), as
+`/audio/<serial>`, a second go2rtc source re-encoded to Opus for WebRTC.
 
 ## Why the patches exist
 
@@ -60,7 +59,7 @@ running the current version.
 ## When the changes land upstream
 
 Pull requests to [ha-eufy-sdk-bridge](https://github.com/mega-yfue/ha-eufy-sdk-bridge) are planned.
-Once a released version includes both:
+Once a released version includes all three:
 
 1. Stop this app and set it not to start on boot.
 2. Install and start the official app.
