@@ -2,6 +2,10 @@
 
 What changed and when. Newest first; the details are in `git log`.
 
+- **2026-12-11** 0.9.0-audio.3: a fourth patch for the standalone indoor camera (T8W11). Its event recordings are
+  listed (read level-2, a day at a time) and play, every event gets `tags`, and three new routes read its continuous
+  recording: `/timeline`, `/playback` and `/recording-status`. Tested on synthetic fixtures; the request shapes were
+  verified on the camera beforehand.
 - **2026-12-05** 0.9.0-audio.2: a third patch reports param 1131 as `deviceStatus` where a model's table leaves it
   unnamed, so the T8210C doorbell and the T8W11C indoor camera keep their Connectivity sensors under the official
   integration 0.8.0.

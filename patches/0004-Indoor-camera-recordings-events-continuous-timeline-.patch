@@ -1,0 +1,2369 @@
+From 9492df40398a2666fa23ea3b2b865097be83e6ac Mon Sep 17 00:00:00 2001
+From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:06:44 +0000
+Subject: [PATCH 4/4] Indoor camera recordings: events, continuous timeline,
+ playback, status
+
+A standalone indoor camera (Indoor Cam C220, T8W11) is its own station
+and keeps a continuous recording on its card. This makes the event
+routes work for it and adds three routes for the continuous recording.
+
+/events/<sn>: the camera ACKs the SDK's level-1 database query and
+ignores it, so it is read level-2 (sendControlLevel2 1306), collecting
+every 1306 frame (its replies are often plaintext, signCode 0, which
+dbChunk skips). It answers one day at a time: inner cmd 10008 lists the
+days that have records, then 10017 is asked for each of those days.
+Every event gains `tags`, ordered and without duplicates: its trigger
+(indoor 2 motion, 4 sound; doorbell 8 ring, 4 motion), then its
+record_crop_picture_info rows (2 person, 4 vehicle, 8 pet, 128 sound).
+An indoor event's kind is its first tag; the doorbell's kind is
+unchanged. Ids may have 14 digits (yyyyMMddHHmmss on the camera).
+/event-video takes the camera's media from channel 101; a picture the
+camera doesn't serve is a 404.
+
+src/continuous.mjs, new, the eufy app's continuous-playback commands
+(1700 commandType 6000/6001, as documented in ferryhe/eufy-agent-hub
+CONTINUOUS_PLAYBACK.md, MIT), level-1 with level-2 as a fallback:
+- GET /timeline/<sn>?from=&to= (Unix s, at most 7 days): the recorded
+  spans, oldest first, spans less than 2 s apart merged. A past range is
+  cached for 60 s.
+- GET /playback/<sn>?start=&seconds=5..120&speed=1|4: an mp4 with range
+  requests and X-Clip-Start/X-Clip-End (Unix ms of its first and last
+  frame). Collected on the frames' 64-bit timestamps from the first kept
+  frame, keyframes decrypted with the key code from the 6001 answer, a
+  keyframe that doesn't decrypt dropped with its P-frames. One playback
+  at a time per camera (409), 45 s hard limit, stop always sent, clips
+  kept 10 minutes in /tmp.
+- GET /recording-status/<sn>: continuous recording, motion and sound
+  detection and record audio from the params the camera reports on
+  connect (1103, through the SDK's p2p event; no request), and the
+  card's free MB from CMD_SDINFO_EX (1144), asked at most every 10 min.
+Every 6000/6001 request is checked before it is sent: only the timeline
+read and playback start (cmd 0) / stop (cmd 3) with play_type 0 pass.
+Nothing writes to the camera or its card, and every read runs in the
+DB lock. Other cameras (a doorbell on its chime) answer 404 unsupported.
+
+The request and reply shapes were verified on a C220 outside the
+bridge; the routes are tested on synthetic fixtures.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server.mjs                  |   2 +
+ src/continuous.mjs          | 702 ++++++++++++++++++++++++++++++++++++
+ src/http-routes.mjs         |  72 +++-
+ src/station-events.mjs      | 322 +++++++++++++++--
+ test/continuous.test.mjs    | 664 ++++++++++++++++++++++++++++++++++
+ test/indoor-events.test.mjs | 342 ++++++++++++++++++
+ 6 files changed, 2053 insertions(+), 51 deletions(-)
+ create mode 100644 src/continuous.mjs
+ create mode 100644 test/continuous.test.mjs
+ create mode 100644 test/indoor-events.test.mjs
+
+diff --git a/server.mjs b/server.mjs
+index 65b27b6..389fcda 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -35,6 +35,7 @@ import { createSolix } from "./src/solix.mjs";
+ import { createClips } from "./src/clip.mjs";
+ import { createRecordings } from "./src/recordings.mjs";
+ import { createStationEvents } from "./src/station-events.mjs";
++import { createContinuous } from "./src/continuous.mjs";
+ import { createRecordingArchive } from "./src/recording-archive.mjs";
+ import { createHttpHandler } from "./src/http-routes.mjs";
+ import { createWsServer } from "./src/ws-server.mjs";
+@@ -86,6 +87,7 @@ Object.assign(
+   createClips(ctx),
+   createRecordings(ctx),
+   createStationEvents(ctx),
++  createContinuous(ctx),
+   createRecordingArchive(ctx),
+ );
+ 
+diff --git a/src/continuous.mjs b/src/continuous.mjs
+new file mode 100644
+index 0000000..9c36a1b
+--- /dev/null
++++ b/src/continuous.mjs
+@@ -0,0 +1,702 @@
++// /timeline/<sn>, /playback/<sn> and /recording-status/<sn>: the continuous (24/7) SD-card recording of a standalone
++// indoor camera (Indoor Cam C220, T8W11), over the camera's own P2P session. The camera is its own station.
++//
++// The requests are the eufy app's continuous-playback commands, documented for a HomeBase 3 in
++// ferryhe/eufy-agent-hub capabilities/recordings/CONTINUOUS_PLAYBACK.md (MIT); the standalone camera answers them
++// the same way. All go as CMD_CONTROL_PAYLOAD (1700) on channel 0, level-1 (`sendStringPayloadCommand`), with the
++// level-2 form (`sendRawLevel2`) as a fallback when the camera doesn't answer:
++//
++//   timeline  {commandType:6000, data:{device_sn, begin_time, end_time}} (Unix s)
++//             → 1700 result 0, then a 1351 frame {cmd:6000, payload:{begin_time, end_time,
++//               videos:[{start_time, stop_time, cipher_id}]}}; a gap means nothing was recorded.
++//   play      {commandType:6001, data:{session_id:125, cmd:0, begin_time, play_speed:1|4, play_type:0, device_sn,
++//               account_id:<station admin_user_id>, index:0}}
++//             → 1700 result 0, then a 6001 frame (channel 0) whose text is the key code ("01" + 8 digits, NUL, 0xcc
++//               padding), then 1300/1301 media on channel 100 + device channel (101 seen on a C220 on channel 0), at
++//               about 3x real time (speed 4: about 6x, video only).
++//   stop      {commandType:6001, data:{session_id:123, cmd:3, begin_time:0, play_speed:1, play_type:0, file_path:"",
++//               device_sn, index:0}} → media stops at once.
++//
++// The media is the same format as an event download (station-events.mjs): a 22-byte video header (u32 length, u8
++// keyframe flag at 4, u16 fps at 8, u16 width/height at 10/12, 64-bit Unix-ms timestamp at 14; the SDK's
++// parseVideoFrameHeader reads only 32 bits of it) and H.264. Keyframes with signCode > 0 have their first 128 bytes
++// AES-128-ECB under the first 16 bytes of getImageKey(camera serial, camera p2p_did, code). P-frames and audio
++// (16-byte header + ADTS AAC) are plaintext. A keyframe that doesn't decrypt to a start code is dropped with the
++// P-frames after it, until the next good keyframe (the code may change at a week boundary).
++//
++// Safety: only this module's own requests are checked here (checkContinuousRequest), before every send: 6000 with
++// exactly {device_sn, begin_time, end_time}, 6001 only to start (cmd 0) or stop (cmd 3) a continuous playback
++// (play_type 0). Nothing here writes to the camera or its card. Every camera read runs inside the bridge's DB lock
++// (ctx.withDbLock), one playback at a time per camera, with a hard timeout, and the stop is always sent.
++//
++// /recording-status reads the settings dump the camera sends on P2P connect (CMD_CAMERA_INFO 1103) and the setting
++// changes it notifies (1351), as the SDK hands them to its `p2p` event: 6010 continuous recording, 6040 motion
++// detection, 6043 sound detection, 6012 record audio. No request is sent for them. The free space on the card comes
++// from CMD_SDINFO_EX (1144), a read, asked at most every 10 minutes.
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { createDecipheriv } from "node:crypto";
++import { getImageKey } from "@mega-yfue/eufy-sdk";
++import { muxMp4 } from "./clip.mjs";
++
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++const SN_RE = /^[A-Z0-9]{8,24}$/;
++const CMD_CONTROL_PAYLOAD = 1700;
++const CMD_NOTIFY_PAYLOAD = 1351;
++const CMD_CAMERA_INFO = 1103;
++const CMD_SDINFO_EX = 1144;
++const CMD_VIDEO = 1300;
++const CMD_AUDIO = 1301;
++const TIMELINE = 6000;
++const PLAYBACK = 6001;
++const DAY_S = 86_400;
++const MAX_RANGE_S = 7 * DAY_S;
++const SPAN_GAP_S = 2; // spans closer than this are one span
++const TIMELINE_TTL_MS = 60_000;
++const CLIP_TTL_MS = 10 * 60_000;
++const SD_TTL_MS = 10 * 60_000;
++const BATTERY_PARAM = 1101;
++
++/** The 1103 params /recording-status reports, by name. */
++export const STATUS_PARAMS = { continuous: 6010, motion: 6040, sound: 6043, record_audio: 6012 };
++
++/**
++ * Whether a camera keeps a continuous recording these requests read: a standalone indoor camera (T8W11), or more
++ * generally a mains camera that is its own station. A camera on a HomeBase or chime, a doorbell, and a battery
++ * camera don't.
++ */
++export function continuousSupported(dev) {
++  if (!dev?.sn) return false;
++  if (dev.stationSn && dev.stationSn !== dev.sn) return false;
++  const model = String(dev.model ?? dev.raw?.device_model ?? "");
++  if (/^T8W11/i.test(model)) return true;
++  if (dev.deviceClass !== "camera" || /^T82/i.test(model)) return false;
++  return dev.params?.[BATTERY_PARAM] === undefined;
++}
++
++const KEYS_6000 = "begin_time,device_sn,end_time";
++const KEYS_6001 = new Set([
++  "session_id",
++  "cmd",
++  "begin_time",
++  "play_speed",
++  "play_type",
++  "device_sn",
++  "account_id",
++  "index",
++  "file_path",
++]);
++
++/**
++ * Throw unless `request` is a continuous-recording read this module may send: a 6000 timeline query with exactly
++ * {begin_time, device_sn, end_time} and integer times, or a 6001 playback start (cmd 0) or stop (cmd 3) with
++ * play_type 0 and only the fields the app sends. Answers the request.
++ */
++export function checkContinuousRequest(request) {
++  const { commandType, data, ...extra } = request ?? {};
++  const refuse = (why) => {
++    throw new Error(`refused to send continuous request: ${why}`);
++  };
++  if (Object.keys(extra).length) refuse(`unexpected fields ${Object.keys(extra)}`);
++  if (!data || typeof data !== "object" || Array.isArray(data)) refuse(`commandType ${commandType} without data`);
++  const keys = Object.keys(data).sort();
++  if (commandType === TIMELINE) {
++    if (keys.join() !== KEYS_6000) refuse(`6000 with fields ${keys}`);
++    if (!Number.isInteger(data.begin_time) || !Number.isInteger(data.end_time)) refuse("6000 times must be integers");
++    if (typeof data.device_sn !== "string" || !data.device_sn) refuse("6000 without a device_sn");
++    return request;
++  }
++  if (commandType === PLAYBACK) {
++    const unexpected = keys.filter((k) => !KEYS_6001.has(k));
++    if (unexpected.length) refuse(`6001 with fields ${unexpected}`);
++    if (data.play_type !== 0) refuse(`6001 play_type ${data.play_type} (only 0, continuous)`);
++    if (data.cmd !== 0 && data.cmd !== 3) refuse(`6001 cmd ${data.cmd} (only 0 start and 3 stop)`);
++    return request;
++  }
++  return refuse(`commandType ${commandType} is not a continuous-recording read`);
++}
++
++/** Check and send one request: level-1 1700, or level-2 1700 (answers false when the session has no level-2 key). */
++function sendRequest(session, request, channel, level2) {
++  const json = JSON.stringify(checkContinuousRequest(request));
++  if (level2)
++    return (
++      typeof session.sendRawLevel2 === "function" && session.sendRawLevel2(json, channel, CMD_CONTROL_PAYLOAD) === true
++    );
++  session.sendStringPayloadCommand(CMD_CONTROL_PAYLOAD, json, channel);
++  return true;
++}
++
++/** A frame's JSON: the SDK's parse, else the NUL-terminated text of its payload. */
++function jsonOf(f) {
++  if (f.json && typeof f.json === "object") return f.json;
++  if (!Buffer.isBuffer(f.data)) return undefined;
++  const text = f.data.toString("utf8").split("\0")[0];
++  if (!text.startsWith("{")) return undefined;
++  try {
++    return JSON.parse(text);
++  } catch {
++    return undefined;
++  }
++}
++
++/**
++ * The recorded spans of a 6000 reply's `videos`, clipped to [from, to], oldest first, with spans less than `gap`
++ * seconds apart merged: `[{start, end}]` in Unix seconds.
++ */
++export function mergeSpans(videos, { from = -Infinity, to = Infinity, gap = SPAN_GAP_S } = {}) {
++  const spans = [];
++  for (const v of Array.isArray(videos) ? videos : []) {
++    const start = Math.max(Number(v?.start_time ?? v?.start), from);
++    const end = Math.min(Number(v?.stop_time ?? v?.end_time ?? v?.end), to);
++    if (Number.isFinite(start) && Number.isFinite(end) && end > start) spans.push({ start, end });
++  }
++  spans.sort((a, b) => a.start - b.start);
++  const out = [];
++  for (const s of spans) {
++    const last = out.at(-1);
++    if (last && s.start - last.end < gap) last.end = Math.max(last.end, s.end);
++    else out.push({ ...s });
++  }
++  return out;
++}
++
++/**
++ * Ask the camera for the recorded spans between `begin` and `end` (Unix s): the reply's `videos`. Level-1 first,
++ * then once as level-2 when the camera doesn't answer within `timeoutMs`. Throws when neither is answered.
++ */
++export async function queryTimeline(session, { sn, begin, end, channel = 0, timeoutMs = 6000 }) {
++  const request = checkContinuousRequest({
++    commandType: TIMELINE,
++    data: { device_sn: sn, begin_time: begin, end_time: end },
++  });
++  let reply;
++  const onData = (f) => {
++    if (f.commandId !== CMD_NOTIFY_PAYLOAD || reply) return;
++    const j = jsonOf(f);
++    if (j?.cmd !== TIMELINE) return;
++    let p = j.payload;
++    if (typeof p === "string") {
++      try {
++        p = JSON.parse(p);
++      } catch {
++        return;
++      }
++    }
++    if (!p || typeof p !== "object") return;
++    // Another range's late answer is not this one's.
++    if (p.begin_time !== undefined && Number(p.begin_time) !== begin) return;
++    if (p.end_time !== undefined && Number(p.end_time) !== end) return;
++    reply = p;
++  };
++  session.on("data", onData);
++  try {
++    for (const level2 of [false, true]) {
++      if (!sendRequest(session, request, channel, level2)) continue;
++      for (let i = 0; i < timeoutMs / 100 && !reply; i++) await sleep(100);
++      if (reply) break;
++    }
++  } finally {
++    session.off?.("data", onData);
++  }
++  if (!reply) throw new Error("the camera did not answer the timeline query");
++  return Array.isArray(reply.videos) ? reply.videos : [];
++}
++
++/**
++ * Collects a playback's frames into a clip as they arrive. Frames wait until the key code is known; each keyframe is
++ * then decrypted and checked, and a keyframe that doesn't decrypt to a start code is dropped with the P-frames
++ * after it. The clip starts at the first good keyframe and is `done` at the first video frame `wantMs` or more after
++ * it (frame timestamps, not wall-clock time); frames from then on are dropped.
++ */
++export function createClipAssembler({ sn, p2pDid, wantMs }) {
++  let code;
++  const keys = new Map();
++  const pending = [];
++  const video = [];
++  const audio = [];
++  let seenKeyframe = false;
++  let firstMs;
++  let lastMs;
++  let fps = 0;
++  let frames = 0;
++  const clip = { done: false, badKeyframes: 0 };
++  const keyFor = (c) => {
++    if (!keys.has(c)) keys.set(c, Buffer.from(getImageKey(sn, p2pDid, c), "utf-8").subarray(0, 16));
++    return keys.get(c);
++  };
++  function take(f) {
++    if (clip.done) return;
++    if (!f.video) {
++      if (seenKeyframe && f.raw.length > 16) audio.push(f.raw.subarray(16));
++      return;
++    }
++    if (f.raw.length < 22) return;
++    const len = f.raw.readUInt32LE(0);
++    const ts = Number(f.raw.readBigUInt64LE(14));
++    const body = Buffer.from(f.raw.subarray(22, 22 + len));
++    if ((f.raw[4] & 1) === 1) {
++      if (f.signCode > 0 && body.length >= 128 && code) {
++        const d = createDecipheriv("aes-128-ecb", keyFor(code), null);
++        d.setAutoPadding(false);
++        Buffer.concat([d.update(body.subarray(0, 128)), d.final()]).copy(body, 0);
++      }
++      if (body.length < 5 || body.readUInt32BE(0) !== 1) {
++        seenKeyframe = false; // wrong or no key: skip to the next good keyframe
++        clip.badKeyframes++;
++        return;
++      }
++      seenKeyframe = true;
++    }
++    if (!seenKeyframe) return;
++    if (firstMs !== undefined && ts - firstMs >= wantMs) {
++      clip.done = true;
++      return;
++    }
++    firstMs ??= ts;
++    lastMs = ts;
++    fps ||= f.raw.readUInt16LE(8);
++    frames++;
++    video.push(body);
++  }
++  const flush = () => {
++    while (pending.length && !clip.done) take(pending.shift());
++    pending.length = 0;
++  };
++  clip.setCode = (c) => {
++    code = c;
++    flush();
++  };
++  clip.push = (f) => {
++    if (clip.done) return;
++    if (code === undefined) pending.push(f);
++    else take(f);
++  };
++  /** `{ video, audio, fps, firstMs, lastMs, frames, durationMs, missingFrames }` for muxMp4, or undefined. */
++  clip.result = () => {
++    flush();
++    if (!video.length) return undefined;
++    const rate = fps > 0 && fps <= 60 ? fps : 15;
++    const durationMs = lastMs - firstMs;
++    // Fewer pictures than the rate and span call for (speed 4 sends fewer): spread them over the span instead.
++    const expected = Math.round((durationMs * rate) / 1000) + 1;
++    return {
++      video: Buffer.concat(video),
++      audio: Buffer.concat(audio),
++      fps: rate,
++      firstMs,
++      lastMs,
++      frames,
++      durationMs,
++      missingFrames: Math.max(0, expected - frames),
++    };
++  };
++  return clip;
++}
++
++/**
++ * Play `seconds` of the continuous recording from `begin` (Unix s), measured from the first kept frame, and answer
++ * the clip (see createClipAssembler) or `{ status, error }`. Gives up when no media comes for `idleMs`, and at
++ * `deadline`. When neither a key code nor media comes within `fallbackMs`, stops and asks again as level-2. The stop
++ * is always sent, in each form the start was.
++ */
++export async function playRecording(
++  session,
++  {
++    sn,
++    accountId,
++    p2pDid,
++    begin,
++    seconds,
++    speed = 1,
++    channel = 0,
++    idleMs = 10_000,
++    fallbackMs = 5_000,
++    deadline,
++    log = () => {},
++  },
++) {
++  deadline ??= Date.now() + 45_000;
++  const clip = createClipAssembler({ sn, p2pDid, wantMs: seconds * 1000 });
++  const media = new Set([100 + channel, 101]);
++  let anyMedia = false;
++  let codeSeen = false;
++  let lastMedia = Date.now();
++  const onData = (f) => {
++    if (f.commandId === PLAYBACK && (f.channel === channel || f.channel === 0)) {
++      const text = Buffer.from(f.data ?? f.raw ?? [])
++        .toString("latin1")
++        .split("\0")[0];
++      if (/^01\d{8}$/.test(text)) {
++        codeSeen = true;
++        clip.setCode(text);
++      } else log(`6001 frame without a key code (${text.length} chars)`);
++      return;
++    }
++    if ((f.commandId === CMD_VIDEO || f.commandId === CMD_AUDIO) && media.has(f.channel) && f.raw) {
++      anyMedia = true;
++      lastMedia = Date.now();
++      clip.push({ video: f.commandId === CMD_VIDEO, signCode: f.signCode, raw: Buffer.from(f.raw) });
++    }
++  };
++  const start = {
++    commandType: PLAYBACK,
++    data: {
++      session_id: 125,
++      cmd: 0,
++      begin_time: begin,
++      play_speed: speed,
++      play_type: 0,
++      device_sn: sn,
++      account_id: accountId,
++      index: 0,
++    },
++  };
++  const stop = {
++    commandType: PLAYBACK,
++    data: {
++      session_id: 123,
++      cmd: 3,
++      begin_time: 0,
++      play_speed: 1,
++      play_type: 0,
++      file_path: "",
++      device_sn: sn,
++      index: 0,
++    },
++  };
++  checkContinuousRequest(start);
++  checkContinuousRequest(stop);
++  const startedVia = new Set();
++  let ended = "done";
++  session.on("data", onData);
++  try {
++    startedVia.add(false);
++    sendRequest(session, start, channel, false);
++    let since = Date.now();
++    let triedLevel2 = false;
++    while (!clip.done) {
++      await sleep(100);
++      const now = Date.now();
++      if (now >= deadline) {
++        ended = "hard timeout";
++        break;
++      }
++      if (!anyMedia && !codeSeen && !triedLevel2 && now - since >= fallbackMs) {
++        triedLevel2 = true;
++        sendRequest(session, stop, channel, false);
++        if (sendRequest(session, start, channel, true)) {
++          startedVia.add(true);
++          since = lastMedia = Date.now();
++        }
++      }
++      if (now - lastMedia >= idleMs) {
++        ended = anyMedia ? "stream went quiet" : "nothing came";
++        break;
++      }
++    }
++  } finally {
++    for (const level2 of startedVia) {
++      try {
++        sendRequest(session, stop, channel, level2);
++      } catch {
++        /* the session went away */
++      }
++    }
++    await sleep(300); // the last frames in flight
++    session.off?.("data", onData);
++  }
++  const out = clip.result();
++  if (out) return { ...out, ended };
++  if (!anyMedia) return { status: 504, error: "the camera sent no recording for that time" };
++  if (!codeSeen) return { status: 504, error: "the camera sent no key code" };
++  return { status: 502, error: "the recording could not be decrypted" };
++}
++
++/** A param value as on/off: numbers, "0"/"1", booleans, and base64 JSON ("ey…") like {"enable":1}. Else null. */
++export function paramFlag(v) {
++  if (v === undefined || v === null || v === "") return null;
++  if (typeof v === "boolean") return v;
++  if (typeof v === "number") return Number.isFinite(v) ? v !== 0 : null;
++  if (typeof v === "object") {
++    for (const k of ["enable", "enabled", "status", "switch", "onoff", "value"]) {
++      const f = k in v ? paramFlag(v[k]) : null;
++      if (f !== null) return f;
++    }
++    const first = Object.values(v).find((x) => typeof x === "number" || typeof x === "boolean");
++    return first === undefined ? null : paramFlag(first);
++  }
++  const s = String(v).trim();
++  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s) !== 0;
++  if (/^(true|false)$/i.test(s)) return /^true$/i.test(s);
++  try {
++    if (s.startsWith("{")) return paramFlag(JSON.parse(s));
++    if (s.startsWith("ey")) {
++      const decoded = JSON.parse(Buffer.from(s, "base64").toString("utf8"));
++      return typeof decoded === "string" ? null : paramFlag(decoded);
++    }
++  } catch {
++    /* not JSON */
++  }
++  return null;
++}
++
++/** `{continuous, motion, sound, record_audio}` from a param_type → value map (null where a param is absent). */
++export function recordingStatusFrom(params) {
++  const out = {};
++  for (const [name, id] of Object.entries(STATUS_PARAMS)) out[name] = paramFlag(params?.[id] ?? params?.[String(id)]);
++  return out;
++}
++
++/**
++ * The free space on the card in MB from a CMD_SDINFO_EX (1144) answer: int32 status, u32 total MB, u32 free MB.
++ * Undefined when the answer doesn't look like that.
++ */
++export function parseSdInfoEx(buf) {
++  if (!Buffer.isBuffer(buf) || buf.length < 12) return undefined;
++  const status = buf.readInt32LE(0);
++  const total = buf.readUInt32LE(4);
++  const free = buf.readUInt32LE(8);
++  if (status < 0 || !(total > 0 && total < 16_000_000) || free > total) return undefined;
++  return free;
++}
++
++export function createContinuous(ctx) {
++  const { eufy } = ctx;
++  const t = {
++    idleMs: 10_000,
++    hardMs: 45_000,
++    fallbackMs: 5_000,
++    replyMs: 6_000,
++    sdWaitMs: 3_000,
++    ...ctx.continuousTimings,
++  };
++  const clipRoot = ctx.playbackDir ?? path.join(os.tmpdir(), "eufy-playback");
++  const mux = ctx.muxClip ?? muxMp4;
++  const lock = (fn) => (ctx.withDbLock ? ctx.withDbLock(fn) : fn());
++  const log = (line) => ctx.eventLog?.(line);
++  const timelines = new Map(); // `${sn}:${from}:${to}` -> { at, spans }
++  const playing = new Map(); // sn -> { key, stationSn, promise }: one playback at a time per camera
++  const clips = new Map(); // `${sn}-${start}-${seconds}-${speed}` -> { file, start, end, at }
++  const reported = new Map(); // `${stationSn}:${channel}` -> { params, at }
++  const sdInfo = new Map(); // stationSn -> { freeMb, at }
++  const sdAsked = new Map(); // stationSn -> when 1144 was last sent
++
++  // Clips of an earlier run are stale.
++  void fs.promises.rm(clipRoot, { recursive: true, force: true }).catch(() => {});
++
++  /** Keep the settings a camera reports (1103 on connect, 1351 on a change) and its SD info answer. */
++  function noteFrame(f) {
++    if (!f?.stationSn) return;
++    if (f.commandId === CMD_SDINFO_EX) {
++      const freeMb = parseSdInfoEx(Buffer.isBuffer(f.data) ? f.data : f.raw);
++      if (freeMb !== undefined) sdInfo.set(f.stationSn, { freeMb, at: Date.now() });
++      return;
++    }
++    if (f.commandId !== CMD_CAMERA_INFO && f.commandId !== CMD_NOTIFY_PAYLOAD) return;
++    const tables = [...(f.params ? [[f.channel, f.params]] : []), ...Object.entries(f.channelParams ?? {})];
++    for (const [channel, params] of tables) {
++      if (!Object.values(STATUS_PARAMS).some((id) => params?.[id] !== undefined)) continue;
++      const key = `${f.stationSn}:${channel}`;
++      reported.set(key, { params: { ...reported.get(key)?.params, ...params }, at: Date.now() });
++    }
++  }
++  eufy?.on?.("p2p", (f) => {
++    try {
++      noteFrame(f);
++    } catch {
++      /* never let a status note disturb the SDK's dispatch */
++    }
++  });
++
++  /** The camera behind `sn`, if it keeps a continuous recording: `{ dev, stationSn, channel, accountId, p2pDid }`. */
++  async function cameraFor(sn) {
++    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
++    const devs = await eufy.getDevices();
++    const dev = devs.find((d) => d.sn === sn);
++    if (!dev) return { status: 404, error: "no such device" };
++    if (!continuousSupported(dev)) return { status: 404, error: "unsupported" };
++    const stationSn = dev.stationSn ?? sn;
++    const station = devs.find((d) => d.sn === stationSn) ?? dev;
++    const channel = Number.isInteger(dev.channel)
++      ? dev.channel
++      : Number.isInteger(dev.raw?.device_channel)
++        ? dev.raw.device_channel
++        : 0;
++    const accountId =
++      station.raw?.member?.admin_user_id ?? dev.raw?.member?.admin_user_id ?? eufy.api?.auth?.userId ?? "";
++    return { dev, stationSn, channel, accountId, p2pDid: station.p2pDid ?? station.raw?.p2p_did };
++  }
++  const sessionOf = (cam) => {
++    const s = eufy.getP2pSessions?.().get(cam.stationSn);
++    return s?.isConnected ? s : undefined;
++  };
++
++  /** `{ status: 200, spans }` for [from, to] (Unix s, at most 7 days), or `{ status, error }`. */
++  async function continuousTimeline(sn, fromRaw, toRaw) {
++    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
++    const from = Number(fromRaw);
++    const to = Number(toRaw);
++    if (fromRaw == null || toRaw == null || !Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to <= from)
++      return { status: 400, error: "from and to must be Unix seconds, from before to" };
++    if (to - from > MAX_RANGE_S) return { status: 400, error: "at most 7 days per request" };
++    const cam = await cameraFor(sn);
++    if (!cam.dev) return cam;
++    const key = `${sn}:${from}:${to}`;
++    const reachesNow = to * 1000 >= Date.now(); // still growing: always asked again
++    const hit = timelines.get(key);
++    if (!reachesNow && hit && Date.now() - hit.at < TIMELINE_TTL_MS) return { status: 200, spans: hit.spans };
++    const session = sessionOf(cam);
++    if (!session) return { status: 503, error: "the camera is not connected" };
++    const videos = [];
++    try {
++      // A day at a time: the camera answers a short range for sure, and a week can hold many spans.
++      for (let begin = from; begin < to; begin += DAY_S) {
++        const end = Math.min(to, begin + DAY_S);
++        const got = await lock(() =>
++          queryTimeline(session, { sn, begin, end, channel: cam.channel, timeoutMs: t.replyMs }),
++        );
++        videos.push(...got);
++      }
++    } catch (e) {
++      log(`/timeline ${sn} → 504 ${e?.message ?? e}`);
++      return { status: 504, error: "the camera did not answer the timeline query" };
++    }
++    const spans = mergeSpans(videos, { from, to });
++    if (!reachesNow) {
++      for (const [k, v] of timelines) if (Date.now() - v.at >= TIMELINE_TTL_MS) timelines.delete(k);
++      timelines.set(key, { at: Date.now(), spans });
++    }
++    return { status: 200, spans };
++  }
++
++  async function pruneClips() {
++    for (const [k, c] of clips) {
++      if (Date.now() - c.at < CLIP_TTL_MS) continue;
++      clips.delete(k);
++      await fs.promises.rm(c.file, { force: true }).catch(() => {});
++    }
++  }
++
++  /**
++   * A clip of the continuous recording as an mp4: `{ file, start, end }` (Unix ms of its first and last frame), built
++   * once and kept for 10 minutes, or `{ status, error }`.
++   */
++  async function continuousPlayback(sn, { start: startRaw, seconds: secondsRaw, speed: speedRaw } = {}) {
++    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
++    const start = Number(startRaw);
++    const seconds = secondsRaw == null || secondsRaw === "" ? 30 : Number(secondsRaw);
++    const speed = speedRaw == null || speedRaw === "" ? 1 : Number(speedRaw);
++    if (startRaw == null || !Number.isInteger(start) || start <= 0)
++      return { status: 400, error: "start must be Unix seconds" };
++    if (!Number.isInteger(seconds) || seconds < 5 || seconds > 120)
++      return { status: 400, error: "seconds must be 5 to 120" };
++    if (speed !== 1 && speed !== 4) return { status: 400, error: "speed must be 1 or 4" };
++    const cam = await cameraFor(sn);
++    if (!cam.dev) return cam;
++    void pruneClips();
++    const key = `${sn}-${start}-${seconds}-${speed}`;
++    const cached = clips.get(key);
++    if (cached && Date.now() - cached.at < CLIP_TTL_MS && fs.existsSync(cached.file)) return cached;
++    const running = playing.get(sn);
++    if (running) {
++      if (running.key === key) return running.promise; // the same clip: share it
++      return { status: 409, error: "another playback is running on this camera" };
++    }
++    if (ctx.downloadRunning?.(cam.stationSn))
++      return { status: 409, error: "an event download is running on this camera" };
++    const session = sessionOf(cam);
++    if (!session) return { status: 503, error: "the camera is not connected" };
++    const deadline = Date.now() + t.hardMs;
++    const promise = (async () => {
++      const rec = await lock(async () => {
++        if (deadline - Date.now() < t.idleMs) return { status: 504, error: "the camera's other reads took too long" };
++        return playRecording(session, {
++          sn,
++          accountId: cam.accountId,
++          p2pDid: cam.p2pDid,
++          begin: start,
++          seconds,
++          speed,
++          channel: cam.channel,
++          idleMs: t.idleMs,
++          fallbackMs: t.fallbackMs,
++          deadline,
++          log: (line) => log(`/playback ${sn}: ${line}`),
++        });
++      });
++      if (!rec.video) {
++        log(`/playback ${sn} ${start} → ${rec.status} ${rec.error}`);
++        return rec;
++      }
++      const dir = path.join(clipRoot, sn);
++      const file = path.join(dir, `${start}-${seconds}-${speed}.mp4`);
++      await fs.promises.mkdir(dir, { recursive: true });
++      await mux(rec, file);
++      const entry = { file, start: rec.firstMs, end: rec.lastMs, at: Date.now() };
++      clips.set(key, entry);
++      return entry;
++    })()
++      .catch((e) => {
++        log(`/playback ${sn} ${start} → 502 ${e?.message ?? e}`);
++        return { status: 502, error: "the playback failed" };
++      })
++      .finally(() => playing.delete(sn));
++    playing.set(sn, { key, stationSn: cam.stationSn, promise });
++    return promise;
++  }
++
++  /** The playback running on a station's camera, as a promise that settles when it ends, or undefined. */
++  function playbackFor(stationSn) {
++    for (const p of playing.values()) if (p.stationSn === stationSn) return p.promise;
++    return undefined;
++  }
++
++  /** The settings the camera reported last: its own channel's, else its station's newest. */
++  function reportedFor(cam) {
++    const exact = reported.get(`${cam.stationSn}:${cam.channel}`);
++    if (exact) return exact;
++    let best;
++    for (const [k, v] of reported) if (k.startsWith(`${cam.stationSn}:`) && (!best || v.at > best.at)) best = v;
++    return best;
++  }
++
++  /** `{ status: 200, body: {continuous, motion, sound, record_audio, sd_free_mb, at} }` or `{ status, error }`. */
++  async function recordingStatus(sn) {
++    const cam = await cameraFor(sn);
++    if (!cam.dev) return cam;
++    const entry = reportedFor(cam);
++    if (!entry) return { status: 503, error: "the camera's settings have not been read yet" };
++    const fresh = () => {
++      const s = sdInfo.get(cam.stationSn);
++      return s && Date.now() - s.at < SD_TTL_MS ? s.freeMb : undefined;
++    };
++    let sdFree = fresh();
++    const session = sessionOf(cam);
++    if (
++      sdFree === undefined &&
++      session &&
++      typeof session.sendCommand === "function" &&
++      Date.now() - (sdAsked.get(cam.stationSn) ?? 0) >= SD_TTL_MS
++    ) {
++      sdAsked.set(cam.stationSn, Date.now());
++      await lock(async () => {
++        try {
++          session.sendCommand(CMD_SDINFO_EX, cam.channel); // a read: the card's total and free MB
++        } catch {
++          return;
++        }
++        for (let i = 0; i < t.sdWaitMs / 100 && fresh() === undefined; i++) await sleep(100);
++      });
++      sdFree = fresh();
++    }
++    sdFree ??= sdInfo.get(cam.stationSn)?.freeMb;
++    return {
++      status: 200,
++      body: { ...recordingStatusFrom(entry.params), sd_free_mb: sdFree ?? null, at: Math.floor(entry.at / 1000) },
++    };
++  }
++
++  return { continuousTimeline, continuousPlayback, recordingStatus, playbackFor };
++}
+diff --git a/src/http-routes.mjs b/src/http-routes.mjs
+index d471911..a20ca97 100644
+--- a/src/http-routes.mjs
++++ b/src/http-routes.mjs
+@@ -25,6 +25,30 @@ import { storedThumbnailSeenAt } from "./stored-thumbnail.mjs";
+ import { redactSecrets } from "./redact.mjs";
+ import { cameraViews, cameraView, requestedView, requestedOutputResolution } from "./camera-views.mjs";
+ 
++/** Serve a file whole or by a byte range (iOS won't play video without range requests). */
++async function serveFileRange(req, res, file, headers) {
++  const size = (await fs.promises.stat(file)).size;
++  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
++  let start = 0;
++  let end = size - 1;
++  if (m && (m[1] || m[2])) {
++    start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
++    end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
++    if (start > end || start >= size) {
++      res.writeHead(416, { "content-range": `bytes */${size}` });
++      return res.end();
++    }
++  }
++  const partial = !!m && (start > 0 || end < size - 1);
++  res.writeHead(partial ? 206 : 200, {
++    "content-length": end - start + 1,
++    "accept-ranges": "bytes",
++    ...headers,
++    ...(partial ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
++  });
++  return fs.createReadStream(file, { start, end }).pipe(res);
++}
++
+ function json(res, code, body) {
+   const s = redactSecrets(JSON.stringify(body));
+   res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) });
+@@ -487,27 +511,37 @@ export function createHttpHandler(ctx) {
+         error: "events unavailable",
+       };
+       if (!r.file) return json(res, r.status ?? 404, { error: r.error ?? "no video" });
+-      const size = (await fs.promises.stat(r.file)).size;
+-      const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
+-      let start = 0;
+-      let end = size - 1;
+-      if (m && (m[1] || m[2])) {
+-        start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+-        end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+-        if (start > end || start >= size) {
+-          res.writeHead(416, { "content-range": `bytes */${size}` });
+-          return res.end();
+-        }
+-      }
+-      const partial = !!m && (start > 0 || end < size - 1);
+-      res.writeHead(partial ? 206 : 200, {
++      return serveFileRange(req, res, r.file, { "content-type": "video/mp4", "cache-control": "max-age=86400" });
++    }
++    // A standalone indoor camera's continuous recording: its recorded spans, a clip of any moment of it, and whether
++    // it is recording at all (see continuous.mjs). Other cameras answer 404 {"error":"unsupported"}.
++    if (kind === "timeline" && sn) {
++      const q = url.searchParams;
++      const r = (await ctx.continuousTimeline?.(sn, q.get("from"), q.get("to"))) ?? {
++        status: 404,
++        error: "unsupported",
++      };
++      return json(res, r.status, r.status === 200 ? { spans: r.spans } : { error: r.error });
++    }
++    if (kind === "playback" && sn) {
++      const q = url.searchParams;
++      const r = (await ctx.continuousPlayback?.(sn, {
++        start: q.get("start"),
++        seconds: q.get("seconds"),
++        speed: q.get("speed"),
++      })) ?? { status: 404, error: "unsupported" };
++      if (!r.file) return json(res, r.status ?? 404, { error: r.error ?? "no clip" });
++      return serveFileRange(req, res, r.file, {
+         "content-type": "video/mp4",
+-        "content-length": end - start + 1,
+-        "accept-ranges": "bytes",
+-        "cache-control": "max-age=86400",
+-        ...(partial ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
++        "cache-control": "private, max-age=600",
++        "x-clip-start": String(r.start),
++        "x-clip-end": String(r.end),
++        "access-control-expose-headers": "X-Clip-Start, X-Clip-End",
+       });
+-      return fs.createReadStream(r.file, { start, end }).pipe(res);
++    }
++    if (kind === "recording-status" && sn) {
++      const r = (await ctx.recordingStatus?.(sn)) ?? { status: 404, error: "unsupported" };
++      return json(res, r.status, r.status === 200 ? r.body : { error: r.error });
+     }
+     // The recording a HomeBase 2 stored for this camera's latest detection, as an mp4 (see clip.mjs).
+     if (kind === "clip" && sn) {
+diff --git a/src/station-events.mjs b/src/station-events.mjs
+index 9bbed9f..e54c572 100644
+--- a/src/station-events.mjs
++++ b/src/station-events.mjs
+@@ -18,11 +18,22 @@
+ // Not the same as recordings.mjs (/recordings, /recording): that lists a HomeBase 3's recordings of the current
+ // day by name. This covers any station that keeps the eufy app's event list (verified on a Chime T8020), over
+ // several days, with each event's kind (ring, person, motion) and picture.
++//
++// A standalone indoor camera (Indoor Cam C220, T8W11; the camera is its own station, see continuous.mjs) ACKs the
++// SDK's level-1 database query and ignores it. It answers the level-2 form (sendControlLevel2 1306), often in
++// plaintext (signCode 0, which the SDK's dbChunk skips), and only one day at a time: inner cmd 10008 lists the days
++// that have records, then 10017 is asked for each of those days (start_date = end_date). Its event videos stream on
++// channel 101, and its keyframe key is derived from the camera's own serial and p2p_did.
++//
++// Each event also carries `tags`: what started it (history_record_info.trigger_type; indoor 2 motion, 4 sound;
++// doorbell 8 ring, 4 motion), then what was seen in it (its record_crop_picture_info rows' detection_type: 2 person,
++// 4 vehicle, 8 pet, 128 sound), without duplicates. An indoor event's `kind` is its first tag.
+ import fs from "node:fs";
+ import path from "node:path";
+ import { normalizePushImage, getImageKey } from "@mega-yfue/eufy-sdk";
+ import { createDecipheriv } from "node:crypto";
+ import { muxMp4 } from "./clip.mjs";
++import { continuousSupported } from "./continuous.mjs";
+ 
+ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+ const DAY_MS = 86_400_000;
+@@ -31,6 +42,11 @@ const THUMB_KEEP = Number(process.env.EVENTS_THUMB_KEEP) || 300; // cached thumb
+ const SN_RE = /^[A-Z0-9]{8,24}$/;
+ const VIDEO_KEEP = Number(process.env.EVENTS_VIDEO_KEEP) || 30; // cached event videos kept per camera
+ const ERROR_OPEN_FILE_FAIL = -111;
++const ID_RE = /^\d{1,14}$/;
++const CMD_DATABASE = 1306;
++const DAY_FILTERS = { event_type: 0, ai_type: 0, storage_cloud: -1, trigger_type: 0, detection_type: 0, flag: 0 };
++const INDOOR_PAGE = 100; // rows per 10017 page
++const INDOOR_PAGES = 5; // pages per day at most
+ 
+ /** yyyyMMdd in the bridge's local time (the station's rows are in its own local time too). */
+ const ymd = (d) =>
+@@ -43,6 +59,38 @@ export function eventKind(rec, crop) {
+   return "motion";
+ }
+ 
++const INDOOR_TRIGGERS = { 2: "motion", 4: "sound" };
++const STATION_TRIGGERS = { 8: "ring", 4: "motion" };
++const DETECTIONS = [
++  [2, "person"],
++  [4, "vehicle"],
++  [8, "pet"],
++  [128, "sound"],
++];
++const DETECTION_BITS = DETECTIONS.reduce((m, [bit]) => m | bit, 0);
++
++/**
++ * An event's tags, in order and without duplicates: what started it (trigger_type, read per camera kind), then what
++ * its crop-picture rows saw (detection_type). A doorbell event also keeps its kind as a tag.
++ */
++export function eventTags(rec, crops = [], { indoor = false } = {}) {
++  const tags = [];
++  const add = (tag) => {
++    if (tag && !tags.includes(tag)) tags.push(tag);
++  };
++  const list = Array.isArray(crops) ? crops : crops ? [crops] : [];
++  add((indoor ? INDOOR_TRIGGERS : STATION_TRIGGERS)[rec?.trigger_type]);
++  if (!indoor && rec?.video_type === 1000) add("ring");
++  for (const c of list) {
++    const d = Number(c?.detection_type);
++    if (!Number.isInteger(d) || d <= 0 || (d & ~DETECTION_BITS) !== 0) continue;
++    for (const [bit, tag] of DETECTIONS) if (d & bit) add(tag);
++  }
++  if (!indoor) add(eventKind(rec, list[0]));
++  if (!tags.length) add("motion");
++  return tags;
++}
++
+ /** Seconds between two "yyyy-MM-dd HH:mm:ss" stamps, or undefined. */
+ function secondsBetween(a, b) {
+   const t = (s) => Date.parse(String(s).replace(" ", "T"));
+@@ -88,28 +136,144 @@ export async function queryRecordsInTheClear(session, { accountId, startDate, en
+   }
+   if (!reply) throw new Error("no plaintext history_record_info either");
+   if (reply.mIntRet !== 0 && reply.mIntRet !== undefined) throw new Error(`station answered ${reply.mIntRet}`);
+-  const data = typeof reply.data === "string" ? JSON.parse(reply.data || "[]") : reply.data;
+-  if (!Array.isArray(data)) return [];
+-  // Grouped like the encrypted reply ({table_name, payload:[…]}), or bare rows.
++  return groupsOf(dataOf(reply));
++}
++
++/** A reply's `data` rows: an array, or a string holding one. */
++export function dataOf(doc) {
++  let data = doc?.data;
++  if (typeof data === "string") {
++    try {
++      data = JSON.parse(data || "[]");
++    } catch {
++      return [];
++    }
++  }
++  return Array.isArray(data) ? data : [];
++}
++
++/** Rows grouped like the encrypted reply ({table_name, payload:[…]}), whether they came grouped or bare. */
++function groupsOf(data) {
+   return data.length && data[0]?.table_name ? data : [{ table_name: "history_record_info", payload: data }];
+ }
+ 
+-/** Split a query reply into recording rows and a record_id → crop map. */
++/** Every complete top-level JSON object in `text`, in order; an unfinished one at the end is left out. */
++export function replyDocs(text) {
++  const docs = [];
++  let depth = 0;
++  let start = -1;
++  let inString = false;
++  let escaped = false;
++  for (let i = 0; i < text.length; i++) {
++    const c = text[i];
++    if (inString) {
++      if (escaped) escaped = false;
++      else if (c === "\\") escaped = true;
++      else if (c === '"') inString = false;
++    } else if (c === '"') {
++      if (depth > 0) inString = true;
++    } else if (c === "{") {
++      if (depth++ === 0) start = i;
++    } else if (c === "}" && depth > 0 && --depth === 0) {
++      try {
++        docs.push(JSON.parse(text.slice(start, i + 1)));
++      } catch {
++        /* not JSON after all */
++      }
++    }
++  }
++  return docs;
++}
++
++/**
++ * One level-2 read of history_record_info on a standalone camera: `sendControlLevel2(1306, channel, accountId,
++ * {cmd, table, payload, transaction}, 0)`, then every 1306 frame's text, plaintext or opened, is joined until a
++ * complete reply with `data` arrives. A bare `{mIntRet: 0}` is taken as no rows when nothing follows it. Asks twice
++ * when the camera drops the request. Answers the reply; throws on no answer or a non-zero mIntRet, and with
++ * `noLevel2` set when the session holds no level-2 key.
++ */
++export async function readDbLevel2(
++  session,
++  { accountId, channel = 0, innerCmd, query, timeoutMs = 8000, attempts = 2, ackGraceMs = 1500 },
++) {
++  let text = "";
++  let doc;
++  let failure;
++  let ackAt;
++  const onData = (f) => {
++    if (f.commandId !== CMD_DATABASE || doc || failure) return;
++    const chunk = Buffer.isBuffer(f.data) ? f.data : f.raw ? Buffer.from(f.raw) : undefined;
++    if (!chunk) return;
++    text += chunk.toString("utf8").replace(/\0+/g, "");
++    for (const d of replyDocs(text)) {
++      if (typeof d.mIntRet === "number" && d.mIntRet !== 0) failure = d;
++      else if ("data" in d) doc = d;
++      else if ("mIntRet" in d) ackAt ??= Date.now();
++      if (doc || failure) return;
++    }
++  };
++  session.on("data", onData);
++  try {
++    for (let attempt = 0; attempt < attempts && !doc && !failure; attempt++) {
++      text = "";
++      ackAt = undefined;
++      const sent = session.sendControlLevel2(
++        CMD_DATABASE,
++        channel,
++        accountId,
++        { cmd: innerCmd, table: "history_record_info", payload: query, transaction: String(Date.now()) },
++        0,
++      );
++      if (!sent) throw Object.assign(new Error("the session holds no level-2 key"), { noLevel2: true });
++      const until = Date.now() + timeoutMs;
++      while (!doc && !failure && Date.now() < until && !(ackAt && Date.now() - ackAt >= ackGraceMs)) await sleep(100);
++      if (!doc && !failure && ackAt) doc = { mIntRet: 0, data: [] };
++    }
++  } finally {
++    session.off?.("data", onData);
++  }
++  if (failure) throw new Error(`the camera answered ${innerCmd} with ${failure.mIntRet}`);
++  if (!doc) throw new Error(`the camera did not answer ${innerCmd}`);
++  return doc;
++}
++
++/** Split a query reply into recording rows (newest first, each record once) and a record_id → crop map. */
+ export function rowsOf(groups) {
+   const recs = [];
++  const seen = new Set();
+   const crops = new Map();
+   for (const g of Array.isArray(groups) ? groups : []) {
+     const items = Array.isArray(g?.payload) ? g.payload : [];
+     if (g?.table_name === "record_crop_picture_info") {
+       for (const c of items) if (c?.record_id !== undefined && !crops.has(c.record_id)) crops.set(c.record_id, c);
+     } else {
+-      for (const r of items) if (r?.record_id !== undefined && r.start_time) recs.push(r);
++      for (const r of items) {
++        if (r?.record_id === undefined || !r.start_time || seen.has(String(r.record_id))) continue;
++        seen.add(String(r.record_id));
++        recs.push(r);
++      }
+     }
+   }
+   recs.sort((x, y) => String(y.start_time).localeCompare(String(x.start_time)));
+   return { recs, crops };
+ }
+ 
++/** Every crop-picture row of each record, in reply order: record_id → rows (a row repeated by a later page once). */
++export function cropListsOf(groups) {
++  const lists = new Map();
++  for (const g of Array.isArray(groups) ? groups : []) {
++    if (g?.table_name !== "record_crop_picture_info" || !Array.isArray(g.payload)) continue;
++    for (const c of g.payload) {
++      if (c?.record_id === undefined) continue;
++      const list = lists.get(c.record_id) ?? [];
++      const repeat = c.picture_id !== undefined && list.some((x) => x.picture_id === c.picture_id);
++      if (!repeat) list.push(c);
++      lists.set(c.record_id, list);
++    }
++  }
++  return lists;
++}
++
+ export function createStationEvents(ctx) {
+   const { eufy, eventImageDir } = ctx;
+   const thumbRoot = path.join(eventImageDir, "event-thumbs");
+@@ -119,6 +283,8 @@ export function createStationEvents(ctx) {
+   const downloads = new Map(); // stationSn -> promise chain: one download at a time per station
+   const building = new Map(); // `${sn}/${id}` -> promise of the video being built
+   const inTheClear = new Set(); // stations seen answering the records query only in plaintext
++  const noPicture = new Map(); // `${sn}/${id}` -> time a standalone camera sent no picture for it
++  const downloading = new Set(); // stationSn of each download running
+   const silentUntil = new Map(); // stationSn -> time before which a station that didn't answer isn't asked again
+   const SILENT_BACKOFF_MS = 10 * 60_000;
+   const lock = (fn) => (ctx.withDbLock ? ctx.withDbLock(fn) : fn());
+@@ -136,7 +302,60 @@ export function createStationEvents(ctx) {
+     const accountId =
+       station.raw?.member?.admin_user_id ?? dev.raw?.member?.admin_user_id ?? eufy.api?.auth?.userId ?? "";
+     const channel = Number.isInteger(dev.raw?.device_channel) ? dev.raw.device_channel : 0;
+-    return { session, stationSn, accountId, p2pDid: station.p2pDid ?? station.raw?.p2p_did, channel };
++    const indoor = continuousSupported(dev);
++    const model = String(dev.model ?? dev.raw?.device_model ?? "");
++    return { session, stationSn, accountId, p2pDid: station.p2pDid ?? station.raw?.p2p_did, channel, indoor, model };
++  }
++
++  /**
++   * A standalone camera's records over the last `days` days, the way it answers: 10008 for the days that have
++   * records, then 10017 for each of those days, newest day first, paging back within a day by the oldest
++   * record_id. Answers the reply groups.
++   */
++  async function indoorGroups(st, days) {
++    const startDate = ymd(new Date(Date.now() - days * DAY_MS));
++    const endDate = ymd(new Date(Date.now() + DAY_MS));
++    const read = (innerCmd, query) =>
++      lock(() => readDbLevel2(st.session, { accountId: st.accountId, channel: st.channel, innerCmd, query }));
++    const listed = await read(10008, { start_date: startDate, end_date: endDate, ...DAY_FILTERS });
++    const dayList = [
++      ...new Set(dataOf(listed).map((r) => String(r?.days ?? r?.day ?? (typeof r === "string" ? r : "")))),
++    ]
++      .filter((d) => /^\d{8}$/.test(d) && d >= startDate && d <= endDate)
++      .sort()
++      .reverse();
++    const groups = [];
++    for (const day of dayList) {
++      let cursor = "0";
++      const seen = new Set();
++      for (let page = 0; page < INDOOR_PAGES; page++) {
++        let doc;
++        try {
++          doc = await read(10017, {
++            count: INDOOR_PAGE,
++            start_date: day,
++            end_date: day,
++            start_time: cursor,
++            ...DAY_FILTERS,
++          });
++        } catch (e) {
++          if (e?.noLevel2) throw e;
++          ctx.eventLog?.(`/events ${st.stationSn} day ${day}: ${e?.message ?? e}`);
++          break;
++        }
++        const got = groupsOf(dataOf(doc));
++        groups.push(...got);
++        const ids = got
++          .filter((g) => g?.table_name !== "record_crop_picture_info")
++          .flatMap((g) => (Array.isArray(g?.payload) ? g.payload : []))
++          .map((r) => r?.record_id)
++          .filter((id) => id !== undefined && !seen.has(String(id)));
++        ids.forEach((id) => seen.add(String(id)));
++        if (ids.length < INDOOR_PAGE) break;
++        cursor = String(ids.reduce((a, b) => (Number(b) < Number(a) ? b : a)));
++      }
++    }
++    return groups;
+   }
+ 
+   /** The camera's events of the last `days` days, newest first: `{ status, events }` or `{ status, error }`. */
+@@ -153,43 +372,62 @@ export function createStationEvents(ctx) {
+       return { status: 502, error: "the station did not answer the recordings query (asking again later)" };
+     }
+     let groups;
++    if (st.indoor) {
++      try {
++        groups = await indoorGroups(st, days);
++      } catch (e) {
++        // Only a camera without a level-2 key, or one this read isn't known to suit, tries the station query next.
++        if (!e?.noLevel2 && /^T8W11/i.test(st.model)) {
++          ctx.eventLog?.(`/events ${sn} → 502 ${e?.message ?? e}`);
++          silentUntil.set(st.stationSn, Date.now() + SILENT_BACKOFF_MS);
++          return { status: 502, error: "the camera did not answer the recordings query" };
++        }
++      }
++    }
+     const range = {
+       accountId: st.accountId,
+       startDate: ymd(new Date(Date.now() - days * DAY_MS)),
+       endDate: ymd(new Date(Date.now() + DAY_MS)),
+       count,
+     };
+-    try {
+-      if (inTheClear.has(st.stationSn)) throw new Error("answers in plaintext");
+-      groups = await lock(() => st.session.queryRecordPage(range));
+-    } catch (e) {
++    if (!groups) {
+       try {
+-        groups = await lock(() => queryRecordsInTheClear(st.session, { ...range, channel: st.channel }));
+-        inTheClear.add(st.stationSn);
+-      } catch (e2) {
+-        ctx.eventLog?.(`/events ${sn} → 502 ${e?.message ?? e}; ${e2?.message ?? e2}`);
+-        silentUntil.set(st.stationSn, Date.now() + SILENT_BACKOFF_MS);
+-        return { status: 502, error: "the station did not answer the recordings query" };
++        if (inTheClear.has(st.stationSn)) throw new Error("answers in plaintext");
++        groups = await lock(() => st.session.queryRecordPage(range));
++      } catch (e) {
++        try {
++          groups = await lock(() => queryRecordsInTheClear(st.session, { ...range, channel: st.channel }));
++          inTheClear.add(st.stationSn);
++        } catch (e2) {
++          ctx.eventLog?.(`/events ${sn} → 502 ${e?.message ?? e}; ${e2?.message ?? e2}`);
++          silentUntil.set(st.stationSn, Date.now() + SILENT_BACKOFF_MS);
++          return { status: 502, error: "the station did not answer the recordings query" };
++        }
+       }
+     }
+     const { recs, crops } = rowsOf(groups);
++    const cropLists = cropListsOf(groups);
+     const paths = thumbPaths.get(sn) ?? new Map();
+     const vpaths = videoPaths.get(sn) ?? new Map();
+     const events = [];
+     for (const r of recs) {
+       if (r.device_sn && r.device_sn !== sn) continue; // a station lists every camera it holds
++      const id = Number(r.record_id); // a small row id on a station, yyyyMMddHHmmss on an indoor camera
++      if (!Number.isSafeInteger(id) || !ID_RE.test(String(id))) continue;
+       const crop = crops.get(r.record_id);
+-      if (r.thumb_path) paths.set(String(r.record_id), r.thumb_path);
+-      if (r.storage_path) vpaths.set(String(r.record_id), r.storage_path);
++      const tags = eventTags(r, cropLists.get(r.record_id), { indoor: st.indoor });
++      if (r.thumb_path) paths.set(String(id), r.thumb_path);
++      if (r.storage_path) vpaths.set(String(id), r.storage_path);
+       events.push({
+-        id: r.record_id,
++        id,
+         start: r.start_time,
+         end: r.end_time,
+         seconds: secondsBetween(r.start_time, r.end_time),
+-        kind: eventKind(r, crop),
++        kind: st.indoor ? tags[0] : eventKind(r, crop),
+         trigger: r.trigger_type,
+-        thumb: r.thumb_path ? `/event-thumb/${sn}/${r.record_id}` : undefined,
+-        video: r.storage_path ? `/event-video/${sn}/${r.record_id}` : undefined,
++        tags,
++        thumb: r.thumb_path ? `/event-thumb/${sn}/${id}` : undefined,
++        video: r.storage_path ? `/event-video/${sn}/${id}` : undefined,
+       });
+     }
+     thumbPaths.set(sn, paths);
+@@ -233,7 +471,7 @@ export function createStationEvents(ctx) {
+ 
+   /** One event's picture: `{ jpeg }` (from the disk cache when it has it) or `{ status, error }`. */
+   async function eventThumb(sn, id) {
+-    if (!SN_RE.test(String(sn)) || !/^\d{1,12}$/.test(String(id))) return { status: 400, error: "bad request" };
++    if (!SN_RE.test(String(sn)) || !ID_RE.test(String(id))) return { status: 400, error: "bad request" };
+     const dir = path.join(thumbRoot, sn);
+     const file = path.join(dir, `${id}.jpg`);
+     try {
+@@ -250,8 +488,17 @@ export function createStationEvents(ctx) {
+     if (!thumbPath) return { status: 404, error: "no such event" };
+     const st = await stationFor(sn);
+     if (!st.session) return st;
++    const k = `${sn}/${id}`;
++    if (st.indoor && Date.now() - (noPicture.get(k) ?? 0) < SILENT_BACKOFF_MS)
++      return { status: 404, error: "the camera does not serve this event's picture" };
+     const jpeg = await lock(() => fetchImage(st.session, thumbPath, st.accountId, st.p2pDid));
+     if (!jpeg) {
++      if (st.indoor) {
++        // A standalone camera may not serve its stored pictures this way; don't make every row wait 8 s for it.
++        noPicture.set(k, Date.now());
++        ctx.eventLog?.(`/event-thumb ${sn} ${id} → 404 no image`);
++        return { status: 404, error: "the camera does not serve this event's picture" };
++      }
+       ctx.eventLog?.(`/event-thumb ${sn} ${id} → 504 no image`);
+       return { status: 504, error: "the station sent no image" };
+     }
+@@ -264,11 +511,12 @@ export function createStationEvents(ctx) {
+   /**
+    * Download one recording from the station and decode it: `{ video, audio, fps }` elementary streams, or a
+    * `{ status, error }`. The download request is retried (with a cancel between) when the station doesn't answer,
+-   * which happens now and then; frames are taken on the device's channel or 100 + it (standalone cameras).
++   * which happens now and then; frames are taken on the device's channel or 100 + it (standalone cameras; 101 on
++   * an indoor camera on channel 0).
+    */
+   async function downloadRecording(st, filePath) {
+     const { session, accountId, channel } = st;
+-    const media = new Set([channel, 100 + channel]);
++    const media = new Set([channel, 100 + channel, ...(st.indoor ? [101] : [])]);
+     let reply,
+       finished = false,
+       last = 0;
+@@ -332,7 +580,7 @@ export function createStationEvents(ctx) {
+ 
+   /** One event's video as an mp4 file path (built once, then cached), or `{ status, error }`. */
+   async function eventVideo(sn, id) {
+-    if (!SN_RE.test(String(sn)) || !/^\d{1,12}$/.test(String(id))) return { status: 400, error: "bad request" };
++    if (!SN_RE.test(String(sn)) || !ID_RE.test(String(id))) return { status: 400, error: "bad request" };
+     const dir = path.join(eventImageDir, "event-videos", sn);
+     const file = path.join(dir, `${id}.mp4`);
+     if (fs.existsSync(file)) return { file };
+@@ -351,10 +599,17 @@ export function createStationEvents(ctx) {
+           const st = await stationFor(sn);
+           if (!st.session) return st;
+           const previous = downloads.get(st.stationSn) ?? Promise.resolve();
+-          const run = previous.then(
+-            () => downloadRecording(st, filePath),
+-            () => downloadRecording(st, filePath),
+-          );
++          const download = async () => {
++            // A continuous playback on this camera streams on the same media channel: let it finish first.
++            await ctx.playbackFor?.(st.stationSn);
++            downloading.add(st.stationSn);
++            try {
++              return await downloadRecording(st, filePath);
++            } finally {
++              downloading.delete(st.stationSn);
++            }
++          };
++          const run = previous.then(download, download);
+           downloads.set(
+             st.stationSn,
+             run.then(
+@@ -368,7 +623,7 @@ export function createStationEvents(ctx) {
+             return rec;
+           }
+           await fs.promises.mkdir(dir, { recursive: true });
+-          await muxMp4(rec, file);
++          await (ctx.muxClip ?? muxMp4)(rec, file);
+           void prune(dir, VIDEO_KEEP, ".mp4");
+           return { file };
+         })().finally(() => building.delete(k)),
+@@ -377,5 +632,8 @@ export function createStationEvents(ctx) {
+     return building.get(k);
+   }
+ 
+-  return { listEvents, eventThumb, eventVideo };
++  /** Whether an event download is running on a station (continuous.mjs refuses a playback meanwhile). */
++  const downloadRunning = (stationSn) => downloading.has(stationSn);
++
++  return { listEvents, eventThumb, eventVideo, downloadRunning };
+ }
+diff --git a/test/continuous.test.mjs b/test/continuous.test.mjs
+new file mode 100644
+index 0000000..a216462
+--- /dev/null
++++ b/test/continuous.test.mjs
+@@ -0,0 +1,664 @@
++// continuous.mjs: a standalone indoor camera's continuous recording (/timeline, /playback, /recording-status).
++//
++// - Every 6000/6001 request is checked before it is sent: only the timeline read and playback start/stop pass.
++// - The 6000 reply's spans come back oldest first, clipped to the range, spans < 2 s apart merged; a past range is
++//   cached, a range reaching now is not; more than 7 days is refused.
++// - A playback is collected on frame timestamps (measured from the first kept frame), a keyframe that doesn't decrypt
++//   is dropped with the P-frames after it, the stop is always sent, and a second playback on the camera is 409.
++// - The doorbell (a camera on a chime) is unsupported: 404 without a request.
++// - /recording-status reads the 1103 params the camera pushed (numbers or base64 JSON), and the card's free MB.
++// All serials, ids and codes here are made up.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import http from "node:http";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { EventEmitter } from "node:events";
++import { createCipheriv } from "node:crypto";
++import { getImageKey } from "@mega-yfue/eufy-sdk";
++
++import { loadConfig } from "../src/config.mjs";
++import { createState } from "../src/state.mjs";
++import {
++  createContinuous,
++  checkContinuousRequest,
++  mergeSpans,
++  queryTimeline,
++  createClipAssembler,
++  playRecording,
++  paramFlag,
++  recordingStatusFrom,
++  parseSdInfoEx,
++  continuousSupported,
++} from "../src/continuous.mjs";
++
++process.env.BRIDGE_STREAM_CONSUMER_LOG_MS = "0";
++const { createHttpHandler } = await import("../src/http-routes.mjs");
++
++const SN = "T8W11XXXXXXXXXXX";
++const DID = "TESTDID-000000-ABCDE";
++const ADMIN = "made-up-admin-id";
++const CODE = "0187654321";
++const DOORBELL = "T8210XXXXXXXXXXX";
++const CHIME = "T8020XXXXXXXXXXX";
++const T0 = 1_765_000_000_000; // a frame clock (Unix ms)
++
++const keyOf = (code) => Buffer.from(getImageKey(SN, DID, code), "utf-8").subarray(0, 16);
++function sealedKeyframe(code) {
++  const body = Buffer.alloc(200, 0x22);
++  body.writeUInt32BE(1, 0);
++  body[4] = 0x67;
++  const c = createCipheriv("aes-128-ecb", keyOf(code), null);
++  c.setAutoPadding(false);
++  Buffer.concat([c.update(body.subarray(0, 128)), c.final()]).copy(body, 0);
++  return body;
++}
++const P_FRAME = Buffer.from([0, 0, 0, 1, 0x41, 9, 9, 9]);
++function videoFrame(ts, { keyframe = false, body = P_FRAME, signCode = keyframe ? 1 : 0, channel = 101 } = {}) {
++  const h = Buffer.alloc(22);
++  h.writeUInt32LE(body.length, 0);
++  h[4] = keyframe ? 1 : 0;
++  h.writeUInt16LE(15, 8);
++  h.writeUInt16LE(2304, 10);
++  h.writeUInt16LE(1296, 12);
++  h.writeBigUInt64LE(BigInt(ts), 14);
++  return { commandId: 1300, channel, dataType: 1, signCode, raw: Buffer.concat([h, body]) };
++}
++const audioFrame = (channel = 101) => ({
++  commandId: 1301,
++  channel,
++  signCode: 0,
++  raw: Buffer.concat([Buffer.alloc(16), Buffer.from([0xff, 0xf1, 1, 2])]),
++});
++const codeFrame = (code) => {
++  const data = Buffer.alloc(48, 0xcc);
++  data.write(code + "\0", 0, "latin1");
++  return { commandId: 6001, channel: 0, dataType: 2, signCode: 1, data, raw: data };
++};
++/** A GOP every 15 frames, 15 fps (66 ms apart), for `seconds` of footage from `from`. */
++function footage(from, seconds, code = CODE) {
++  const frames = [];
++  for (let i = 0; i < seconds * 15; i++) {
++    const keyframe = i % 15 === 0;
++    frames.push(
++      videoFrame(from + Math.round((i * 1000) / 15), keyframe ? { keyframe, body: sealedKeyframe(code) } : {}),
++    );
++    if (i % 3 === 0) frames.push(audioFrame());
++  }
++  return frames;
++}
++
++/** A fake camera session: records what is sent, and answers through `on1700(request, viaLevel2)`. */
++function cameraSession({ on1700 = () => {} } = {}) {
++  const s = Object.assign(new EventEmitter(), {
++    isConnected: true,
++    sent: [],
++    sendStringPayloadCommand(cmd, json, channel) {
++      assert.equal(cmd, 1700);
++      const request = JSON.parse(json);
++      s.sent.push({ via: "level1", channel, request });
++      on1700(request, false);
++    },
++    sendRawLevel2(json, channel, outer) {
++      assert.equal(outer, 1700);
++      const request = JSON.parse(json);
++      s.sent.push({ via: "level2", channel, request });
++      on1700(request, true);
++      return true;
++    },
++    sendCommand(cmd, channel) {
++      s.sent.push({ via: "void", cmd, channel });
++    },
++  });
++  s.emitSoon = (frames) => setImmediate(() => frames.forEach((f) => s.emit("data", f)));
++  return s;
++}
++/** A P2P frame as playRecording hands it to the clip assembler. */
++const push = (clip, f) => clip.push({ video: f.commandId === 1300, signCode: f.signCode, raw: f.raw });
++const starts = (s) => s.sent.filter((x) => x.request?.commandType === 6001 && x.request.data.cmd === 0);
++const stops = (s) => s.sent.filter((x) => x.request?.commandType === 6001 && x.request.data.cmd === 3);
++
++const indoorDevice = {
++  sn: SN,
++  model: "T8W11C",
++  deviceClass: "camera",
++  stationSn: SN,
++  channel: 0,
++  p2pDid: DID,
++  raw: { device_channel: 0, member: { admin_user_id: ADMIN } },
++};
++const doorbellDevices = [
++  { sn: DOORBELL, model: "T8210", deviceClass: "camera", stationSn: CHIME, channel: 0, raw: { device_channel: 0 } },
++  { sn: CHIME, model: "T8020", deviceClass: "homebase", stationSn: CHIME, p2pDid: "CHIMEDID", raw: {} },
++];
++
++async function setup(session, timings = {}) {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "continuous-"));
++  const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw" });
++  const state = createState();
++  state.flags.ready = true;
++  const t = { dir, muxed: [], locks: 0 };
++  const eufy = Object.assign(new EventEmitter(), {
++    getDevices: async () => [indoorDevice, ...doorbellDevices],
++    getP2pSessions: () =>
++      new Map([
++        [SN, session],
++        [CHIME, session],
++      ]),
++  });
++  t.eufy = eufy;
++  const ctx = {
++    ...config,
++    state,
++    eufy,
++    eventImageDir: dir,
++    playbackDir: path.join(dir, "playback"),
++    eventLog: () => {},
++    broadcast: () => {},
++    continuousTimings: { idleMs: 400, fallbackMs: 150, replyMs: 200, hardMs: 5000, sdWaitMs: 300, ...timings },
++    withDbLock: async (fn) => {
++      t.locks++;
++      return fn();
++    },
++    muxClip: async (clip, out) => {
++      t.muxed.push(clip);
++      await fs.promises.writeFile(out, Buffer.from("0123456789"));
++    },
++  };
++  Object.assign(ctx, createContinuous(ctx));
++  t.ctx = ctx;
++  const handler = createHttpHandler(ctx);
++  const server = http.createServer((req, res) => void handler(req, res));
++  await new Promise((r) => server.listen(0, "127.0.0.1", r));
++  t.port = server.address().port;
++  t.close = () => {
++    server.closeAllConnections();
++    fs.rmSync(dir, { recursive: true, force: true });
++    return new Promise((r) => server.close(r));
++  };
++  return t;
++}
++
++function get(t, p, headers = {}) {
++  return new Promise((resolve, reject) => {
++    http
++      .get({ host: "127.0.0.1", port: t.port, path: p, headers }, (res) => {
++        const chunks = [];
++        res.on("data", (c) => chunks.push(c));
++        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
++      })
++      .on("error", reject);
++  });
++}
++const body = (r) => JSON.parse(r.body.toString());
++
++test("the request check passes the app's timeline read and playback start/stop, and refuses anything else", () => {
++  const ok6000 = { commandType: 6000, data: { device_sn: SN, begin_time: 1, end_time: 2 } };
++  const start = {
++    commandType: 6001,
++    data: {
++      session_id: 125,
++      cmd: 0,
++      begin_time: 1,
++      play_speed: 4,
++      play_type: 0,
++      device_sn: SN,
++      account_id: "a",
++      index: 0,
++    },
++  };
++  const stop = {
++    commandType: 6001,
++    data: {
++      session_id: 123,
++      cmd: 3,
++      begin_time: 0,
++      play_speed: 1,
++      play_type: 0,
++      file_path: "",
++      device_sn: SN,
++      index: 0,
++    },
++  };
++  for (const r of [ok6000, start, stop]) assert.equal(checkContinuousRequest(r), r);
++  const refused = [
++    { commandType: 6000, data: { ...ok6000.data, extra: 1 } },
++    { commandType: 6000, data: { device_sn: SN, begin_time: "1", end_time: 2 } },
++    { commandType: 6000, data: { device_sn: SN, begin_time: 1.5, end_time: 2 } },
++    { commandType: 6000, data: { begin_time: 1, end_time: 2 } },
++    { commandType: 6001, data: { ...start.data, cmd: 1 } },
++    { commandType: 6001, data: { ...start.data, cmd: 2 } },
++    { commandType: 6001, data: { ...start.data, play_type: 1 } },
++    { commandType: 6001, data: { ...stop.data, file_path: "/mnt/sdcard/x", delete: 1 } },
++    { commandType: 6010, data: { enable: 0 } },
++    { commandType: 1027, data: { path: "/mnt/sdcard" } },
++    { commandType: 6000, data: ok6000.data, value: 1 },
++    { commandType: 6001 },
++    undefined,
++  ];
++  for (const r of refused) assert.throws(() => checkContinuousRequest(r), /refused/, JSON.stringify(r));
++});
++
++test("only a camera that is its own mains station keeps a continuous recording", () => {
++  assert.equal(continuousSupported(indoorDevice), true);
++  assert.equal(continuousSupported(doorbellDevices[0]), false, "a doorbell on a chime");
++  assert.equal(
++    continuousSupported({ ...indoorDevice, model: "T8210", sn: "T8210YYYY" }),
++    false,
++    "a standalone doorbell",
++  );
++  assert.equal(
++    continuousSupported({ sn: "T8400YYYYYYYYYYY", model: "T8400", deviceClass: "camera", params: { 1101: "80" } }),
++    false,
++    "a battery camera",
++  );
++  assert.equal(
++    continuousSupported({ sn: "T8410YYYYYYYYYYY", model: "T8410", deviceClass: "camera", params: {} }),
++    true,
++  );
++});
++
++test("mergeSpans: oldest first, clipped to the range, spans less than 2 s apart merged", () => {
++  const videos = [
++    { start_time: 300, stop_time: 400, cipher_id: 1 },
++    { start_time: 100, stop_time: 200, cipher_id: 1 },
++    { start_time: 201, stop_time: 250, cipher_id: 1 }, // 1 s gap: merged
++    { start_time: 402, stop_time: 500, cipher_id: 1 }, // 2 s gap: kept apart
++    { start_time: 50, stop_time: 120, cipher_id: 1 }, // overlaps, and starts before the range
++    { start_time: 600, stop_time: 600 }, // empty
++    { start_time: "x", stop_time: 700 },
++  ];
++  assert.deepEqual(mergeSpans(videos, { from: 80, to: 450 }), [
++    { start: 80, end: 250 },
++    { start: 300, end: 400 },
++    { start: 402, end: 450 },
++  ]);
++  assert.deepEqual(mergeSpans(undefined), []);
++});
++
++test("queryTimeline reads the 1351 answer for its own range, and asks once more as level-2 when unanswered", async () => {
++  const answer = (begin, end, videos) => ({
++    commandId: 1351,
++    channel: 0,
++    json: { cmd: 6000, payload: { begin_time: begin, end_time: end, videos } },
++  });
++  const s = cameraSession({
++    on1700: (r, level2) => {
++      if (!level2) {
++        s.emitSoon([answer(1, 2, [{ start_time: 9, stop_time: 10 }])]); // another range's late answer
++        return;
++      }
++      s.emitSoon([answer(r.data.begin_time, r.data.end_time, [{ start_time: 1000, stop_time: 1500, cipher_id: 7 }])]);
++    },
++  });
++  const videos = await queryTimeline(s, { sn: SN, begin: 1000, end: 2000, timeoutMs: 200 });
++  assert.deepEqual(videos, [{ start_time: 1000, stop_time: 1500, cipher_id: 7 }]);
++  assert.deepEqual(
++    s.sent.map((x) => [x.via, x.channel, x.request.commandType]),
++    [
++      ["level1", 0, 6000],
++      ["level2", 0, 6000],
++    ],
++  );
++  assert.deepEqual(s.sent[0].request.data, { device_sn: SN, begin_time: 1000, end_time: 2000 });
++});
++
++test("/timeline: day-sized queries, merged spans, a past range cached, a range reaching now not, > 7 days refused", async () => {
++  const s = cameraSession({
++    on1700: (r) => {
++      const { begin_time: b, end_time: e } = r.data;
++      // Continuous recording with a 1 s hiccup at each day boundary and a real gap in the middle of the first day.
++      s.emitSoon([
++        {
++          commandId: 1351,
++          channel: 0,
++          data: Buffer.from(
++            JSON.stringify({
++              cmd: 6000,
++              payload: {
++                begin_time: b,
++                end_time: e,
++                videos: [
++                  { start_time: b - 50, stop_time: b + 3600, cipher_id: 1 },
++                  { start_time: b + 7200, stop_time: e - 1, cipher_id: 1 },
++                ],
++              },
++            }) + "\0",
++          ),
++        },
++      ]);
++    },
++  });
++  const t = await setup(s);
++  try {
++    const from = 1_764_547_200; // a past day (Unix s)
++    const to = from + 2 * 86_400;
++    const r = await get(t, `/timeline/${SN}?from=${from}&to=${to}`);
++    assert.equal(r.status, 200, r.body.toString());
++    assert.deepEqual(body(r).spans, [
++      { start: from, end: from + 3600 },
++      { start: from + 7200, end: from + 86_400 + 3600 },
++      { start: from + 86_400 + 7200, end: to - 1 },
++    ]);
++    assert.equal(s.sent.length, 2, "one query per day");
++    await get(t, `/timeline/${SN}?from=${from}&to=${to}`);
++    assert.equal(s.sent.length, 2, "a past range comes from the cache for 60 s");
++
++    const now = Math.floor(Date.now() / 1000);
++    await get(t, `/timeline/${SN}?from=${now - 3600}&to=${now + 60}`);
++    await get(t, `/timeline/${SN}?from=${now - 3600}&to=${now + 60}`);
++    assert.equal(s.sent.length, 4, "a range reaching now is asked every time");
++
++    assert.equal((await get(t, `/timeline/${SN}?from=${from}&to=${from + 7 * 86_400 + 1}`)).status, 400);
++    assert.equal((await get(t, `/timeline/${SN}?from=${to}&to=${from}`)).status, 400);
++    assert.equal((await get(t, `/timeline/${SN}?from=abc&to=${to}`)).status, 400);
++    assert.equal((await get(t, `/timeline/${SN}?to=${to}`)).status, 400);
++    assert.equal(s.sent.length, 4, "nothing sent for a refused range");
++  } finally {
++    await t.close();
++  }
++});
++
++test("/timeline answers 504 when the camera answers neither form", async () => {
++  const s = cameraSession();
++  const t = await setup(s);
++  try {
++    const r = await get(t, `/timeline/${SN}?from=1764547200&to=1764550800`);
++    assert.equal(r.status, 504);
++    assert.deepEqual(
++      s.sent.map((x) => x.via),
++      ["level1", "level2"],
++    );
++  } finally {
++    await t.close();
++  }
++});
++
++test("the doorbell is unsupported: 404 for timeline, playback and status, nothing sent", async () => {
++  const s = cameraSession();
++  const t = await setup(s);
++  try {
++    for (const p of [
++      `/timeline/${DOORBELL}?from=1764547200&to=1764550800`,
++      `/playback/${DOORBELL}?start=1764547200&seconds=10`,
++      `/recording-status/${DOORBELL}`,
++      `/timeline/${CHIME}?from=1764547200&to=1764550800`,
++    ]) {
++      const r = await get(t, p);
++      assert.equal(r.status, 404, p);
++      assert.deepEqual(body(r), { error: "unsupported" }, p);
++    }
++    assert.equal(s.sent.length, 0);
++    assert.equal((await get(t, `/timeline/T8999NOSUCHDEVICE?from=1&to=2`)).status, 404);
++  } finally {
++    await t.close();
++  }
++});
++
++test("the clip assembler stops on frame timestamps, measured from the first kept frame", () => {
++  const clip = createClipAssembler({ sn: SN, p2pDid: DID, wantMs: 2000 });
++  // The stream starts mid-GOP: P-frames before the first keyframe are not kept, and don't start the clock.
++  push(clip, videoFrame(T0 - 200));
++  push(clip, audioFrame());
++  for (const f of footage(T0, 5)) push(clip, f);
++  assert.equal(clip.done, false, "frames wait for the key code");
++  clip.setCode(CODE);
++  assert.equal(clip.done, true);
++  const out = clip.result();
++  assert.equal(out.firstMs, T0);
++  assert.ok(out.lastMs - out.firstMs < 2000 && out.lastMs - out.firstMs >= 1900, `${out.lastMs - out.firstMs}`);
++  assert.equal(out.frames, 30, "2 s at 15 fps");
++  assert.equal(out.fps, 15);
++  assert.equal(out.missingFrames, 0);
++  assert.equal(out.video.readUInt32BE(0), 1);
++  assert.ok(out.audio.length > 0 && out.audio[0] === 0xff, "ADTS audio after its 16-byte header");
++});
++
++test("a keyframe that doesn't decrypt is dropped with its P-frames, until the next good keyframe", () => {
++  const clip = createClipAssembler({ sn: SN, p2pDid: DID, wantMs: 10_000 });
++  clip.setCode(CODE);
++  push(clip, videoFrame(T0, { keyframe: true, body: sealedKeyframe("0100000000") })); // sealed under another week's code
++  push(clip, videoFrame(T0 + 66));
++  push(clip, videoFrame(T0 + 133));
++  push(clip, videoFrame(T0 + 1000, { keyframe: true, body: sealedKeyframe(CODE) }));
++  push(clip, videoFrame(T0 + 1066));
++  push(clip, videoFrame(T0 + 2000, { keyframe: true, body: sealedKeyframe("0100000000") }));
++  push(clip, videoFrame(T0 + 2066));
++  push(clip, videoFrame(T0 + 3000, { keyframe: true, body: sealedKeyframe(CODE) }));
++  const out = clip.result();
++  assert.equal(clip.badKeyframes, 2);
++  assert.equal(out.firstMs, T0 + 1000);
++  assert.equal(out.lastMs, T0 + 3000);
++  assert.equal(out.frames, 3);
++  assert.equal(out.video.length, 2 * 200 + P_FRAME.length);
++  assert.ok(out.missingFrames > 0, "the gaps make the clip spread its pictures over the span");
++});
++
++test("playRecording: start, key code, frames on channel 101 until the timestamps reach the length, then stop", async () => {
++  const s = cameraSession({
++    on1700: (r) => {
++      if (r.data.cmd === 0) s.emitSoon([codeFrame(CODE), videoFrame(T0, { channel: 0 }), ...footage(T0 + 500, 12)]);
++    },
++  });
++  const out = await playRecording(s, {
++    sn: SN,
++    accountId: ADMIN,
++    p2pDid: DID,
++    begin: 1_765_000_000,
++    seconds: 5,
++    idleMs: 400,
++  });
++  assert.equal(out.firstMs, T0 + 500, "the clip starts at the first kept frame, not at the asked time");
++  assert.ok(out.lastMs - out.firstMs < 5000 && out.lastMs - out.firstMs > 4800);
++  assert.equal(out.frames, 75);
++  assert.deepEqual(starts(s)[0].request, {
++    commandType: 6001,
++    data: {
++      session_id: 125,
++      cmd: 0,
++      begin_time: 1_765_000_000,
++      play_speed: 1,
++      play_type: 0,
++      device_sn: SN,
++      account_id: ADMIN,
++      index: 0,
++    },
++  });
++  assert.equal(stops(s).length, 1, "the stop is sent");
++  assert.equal(s.sent.at(-1).request.data.cmd, 3, "and last");
++  assert.equal(s.listenerCount("data"), 0, "no listener left behind");
++});
++
++test("playRecording: nothing from the camera → level-2 retry, both stops sent, 504", async () => {
++  const s = cameraSession();
++  const out = await playRecording(s, {
++    sn: SN,
++    accountId: ADMIN,
++    p2pDid: DID,
++    begin: 1_765_000_000,
++    seconds: 5,
++    idleMs: 400,
++    fallbackMs: 100,
++  });
++  assert.equal(out.status, 504);
++  assert.deepEqual(
++    s.sent.map((x) => [x.via, x.request.data.cmd]),
++    [
++      ["level1", 0],
++      ["level1", 3],
++      ["level2", 0],
++      ["level1", 3],
++      ["level2", 3],
++    ],
++  );
++});
++
++test("playRecording: frames but no key code → 504; a hard deadline still sends the stop", async () => {
++  const s = cameraSession({ on1700: (r) => r.data.cmd === 0 && s.emitSoon(footage(T0, 2)) });
++  const noCode = await playRecording(s, { sn: SN, accountId: ADMIN, p2pDid: DID, begin: 1, seconds: 5, idleMs: 300 });
++  assert.equal(noCode.status, 504);
++  assert.match(noCode.error, /key code/);
++
++  const slow = cameraSession({
++    on1700: (r) => {
++      if (r.data.cmd !== 0) return;
++      slow.emit("data", codeFrame(CODE));
++      let i = 0;
++      slow.timer = setInterval(() => slow.emit("data", footage(T0 + i++ * 1000, 1)[0]), 50); // never reaches 60 s
++    },
++  });
++  try {
++    const out = await playRecording(slow, {
++      sn: SN,
++      accountId: ADMIN,
++      p2pDid: DID,
++      begin: 1,
++      seconds: 60,
++      idleMs: 1000,
++      deadline: Date.now() + 500,
++    });
++    assert.equal(out.ended, "hard timeout");
++    assert.equal(stops(slow).length, 1);
++  } finally {
++    clearInterval(slow.timer);
++  }
++});
++
++test("/playback serves the clip as mp4 with its first/last frame times, cached; a second playback is 409", async () => {
++  let release;
++  const s = cameraSession({
++    on1700: (r) => {
++      if (r.data.cmd !== 0) return;
++      if (r.data.begin_time === 1_765_000_100) {
++        // A slow playback: the frames come only when the test says so.
++        release = () => s.emitSoon([codeFrame(CODE), ...footage(T0 + 100_000, 6)]);
++        return;
++      }
++      s.emitSoon([codeFrame(CODE), ...footage(T0, 6)]);
++    },
++  });
++  const t = await setup(s, { idleMs: 3000 });
++  try {
++    const r = await get(t, `/playback/${SN}?start=1765000000&seconds=5&speed=1`);
++    assert.equal(r.status, 200, r.body.toString());
++    assert.equal(r.headers["content-type"], "video/mp4");
++    assert.equal(r.headers["x-clip-start"], String(T0));
++    assert.ok(Number(r.headers["x-clip-end"]) - T0 < 5000 && Number(r.headers["x-clip-end"]) - T0 > 4800);
++    assert.equal(r.body.toString(), "0123456789");
++    const part = await get(t, `/playback/${SN}?start=1765000000&seconds=5&speed=1`, { range: "bytes=2-5" });
++    assert.equal(part.status, 206);
++    assert.equal(part.body.toString(), "2345");
++    assert.equal(starts(s).length, 1, "the second ask came from the clip cache");
++    assert.equal(t.muxed.length, 1);
++    assert.ok(t.locks >= 1, "the playback ran inside the DB lock");
++
++    const first = get(t, `/playback/${SN}?start=1765000100&seconds=5`);
++    for (let i = 0; i < 50 && !release; i++) await new Promise((res) => setTimeout(res, 20));
++    const busy = await get(t, `/playback/${SN}?start=1765000200&seconds=5`);
++    assert.equal(busy.status, 409);
++    assert.match(body(busy).error, /another playback/);
++    release();
++    assert.equal((await first).status, 200);
++    assert.equal(starts(s).length, 2, "the refused playback sent nothing");
++
++    assert.equal((await get(t, `/playback/${SN}?start=1765000000&seconds=4`)).status, 400);
++    assert.equal((await get(t, `/playback/${SN}?start=1765000000&seconds=121`)).status, 400);
++    assert.equal((await get(t, `/playback/${SN}?start=1765000000&speed=2`)).status, 400);
++    assert.equal((await get(t, `/playback/${SN}?seconds=10`)).status, 400);
++  } finally {
++    await t.close();
++  }
++});
++
++test("/playback answers 409 while an event download runs on the camera", async () => {
++  const s = cameraSession();
++  const t = await setup(s);
++  try {
++    t.ctx.downloadRunning = (stationSn) => stationSn === SN;
++    assert.equal((await get(t, `/playback/${SN}?start=1765000000&seconds=5`)).status, 409);
++    assert.equal(s.sent.length, 0);
++  } finally {
++    await t.close();
++  }
++});
++
++test("paramFlag and recordingStatusFrom read numbers, strings and base64 JSON", () => {
++  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
++  assert.ok(b64({ enable: 1 }).startsWith("ey"));
++  assert.equal(paramFlag(1), true);
++  assert.equal(paramFlag(0), false);
++  assert.equal(paramFlag("1"), true);
++  assert.equal(paramFlag("0"), false);
++  assert.equal(paramFlag(true), true);
++  assert.equal(paramFlag(b64({ enable: 1 })), true);
++  assert.equal(paramFlag(b64({ status: 0 })), false);
++  assert.equal(paramFlag(b64({ switch: 1, sensitivity: 0 })), true);
++  assert.equal(paramFlag("eyJub3QganNvbg"), null);
++  assert.equal(paramFlag("abc"), null);
++  assert.equal(paramFlag(undefined), null);
++  assert.deepEqual(recordingStatusFrom({ 6010: "1", 6040: 0, 6043: b64({ enable: 1 }), 1135: "0" }), {
++    continuous: true,
++    motion: false,
++    sound: true,
++    record_audio: null,
++  });
++  const sd = Buffer.alloc(12);
++  sd.writeUInt32LE(119_000, 4);
++  sd.writeUInt32LE(3_007, 8);
++  assert.equal(parseSdInfoEx(sd), 3_007);
++  sd.writeUInt32LE(200_000, 8);
++  assert.equal(parseSdInfoEx(sd), undefined, "free larger than total is not an answer");
++  assert.equal(parseSdInfoEx(Buffer.alloc(4)), undefined);
++});
++
++test("/recording-status: 503 until the camera reported its settings, then the 1103 params and the card's free MB", async () => {
++  const s = cameraSession();
++  s.sendCommand = (cmd, channel) => {
++    s.sent.push({ via: "void", cmd, channel });
++    const sd = Buffer.alloc(12);
++    sd.writeUInt32LE(119_000, 4);
++    sd.writeUInt32LE(3_670, 8);
++    setImmediate(() => t.eufy.emit("p2p", { stationSn: SN, channel: 0, commandId: 1144, data: sd, raw: sd }));
++  };
++  const t = await setup(s);
++  try {
++    const before = await get(t, `/recording-status/${SN}`);
++    assert.equal(before.status, 503);
++    assert.equal(s.sent.length, 0);
++
++    const b64 = Buffer.from(JSON.stringify({ enable: 0 })).toString("base64");
++    t.eufy.emit("p2p", {
++      stationSn: SN,
++      channel: 0,
++      commandId: 1103,
++      params: { 6010: "1", 6040: "0", 6043: b64, 6012: "1" },
++    });
++    t.eufy.emit("p2p", { stationSn: SN, channel: 0, commandId: 1300, params: { 6010: "0" } }); // not a settings frame
++    const r = await get(t, `/recording-status/${SN}`);
++    assert.equal(r.status, 200, r.body.toString());
++    const status = body(r);
++    assert.deepEqual(
++      { ...status, at: typeof status.at },
++      {
++        continuous: true,
++        motion: false,
++        sound: false,
++        record_audio: true,
++        sd_free_mb: 3670,
++        at: "number",
++      },
++    );
++    assert.ok(Math.abs(status.at - Date.now() / 1000) < 5, "at is Unix seconds");
++    assert.deepEqual(s.sent, [{ via: "void", cmd: 1144, channel: 0 }]);
++
++    // A setting change the camera notifies lands too; the SD answer is reused for 10 minutes.
++    t.eufy.emit("p2p", { stationSn: SN, channel: 0, commandId: 1351, params: { 6010: "0" } });
++    const later = body(await get(t, `/recording-status/${SN}`));
++    assert.equal(later.continuous, false);
++    assert.equal(later.sd_free_mb, 3670);
++    assert.equal(s.sent.length, 1);
++  } finally {
++    await t.close();
++  }
++});
+diff --git a/test/indoor-events.test.mjs b/test/indoor-events.test.mjs
+new file mode 100644
+index 0000000..22f4af8
+--- /dev/null
++++ b/test/indoor-events.test.mjs
+@@ -0,0 +1,342 @@
++// station-events.mjs on a standalone indoor camera (Indoor Cam C220, T8W11; its own station), and event tags.
++//
++// - /events reads the camera the way it answers: level-2 1306 reads, often plaintext and split over frames; 10008
++//   for the days that have records, then 10017 for each of those days.
++// - Each event carries tags from its trigger and its crop-picture rows, read per camera kind; an indoor event's kind
++//   is its first tag, a doorbell's kind is unchanged. Ids are yyyyMMddHHmmss on the indoor camera.
++// - /event-video downloads an indoor event from channel 101 and decrypts its keyframes with the camera's own key.
++// All serials, ids and codes here are made up.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import http from "node:http";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { EventEmitter } from "node:events";
++import { createCipheriv } from "node:crypto";
++import { getImageKey } from "@mega-yfue/eufy-sdk";
++
++import { loadConfig } from "../src/config.mjs";
++import { createState } from "../src/state.mjs";
++import { createStationEvents, eventTags, readDbLevel2, replyDocs, cropListsOf } from "../src/station-events.mjs";
++
++process.env.BRIDGE_STREAM_CONSUMER_LOG_MS = "0";
++const { createHttpHandler } = await import("../src/http-routes.mjs");
++
++const SN = "T8W11XXXXXXXXXXX";
++const DID = "TESTDID-000000-ABCDE";
++const ADMIN = "made-up-admin-id";
++const CODE = "0112345678";
++
++const ymd = (d) =>
++  `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
++const today = new Date();
++const yesterday = new Date(Date.now() - 86_400_000);
++const stamp = (d, hms) => `${ymd(d).replace(/(\d{4})(\d\d)(\d\d)/, "$1-$2-$3")} ${hms}`;
++const recId = (d, hms) => Number(`${ymd(d)}${hms.replaceAll(":", "")}`);
++
++function rec(d, hms, seconds, trigger) {
++  const id = recId(d, hms);
++  const end = new Date(Date.parse(stamp(d, hms).replace(" ", "T")) + seconds * 1000);
++  const p = (n) => String(n).padStart(2, "0");
++  return {
++    record_id: id,
++    start_time: stamp(d, hms),
++    end_time: `${end.getFullYear()}-${p(end.getMonth() + 1)}-${p(end.getDate())} ${p(end.getHours())}:${p(end.getMinutes())}:${p(end.getSeconds())}`,
++    frame_num: seconds * 15,
++    trigger_type: trigger,
++    video_type: 1,
++    cipher_id: 0,
++    storage_path: `/mnt/sdcard/Camera00/event/${ymd(d).slice(0, 6)}/${ymd(d)}/${id}.zxvideo`,
++    thumb_path: `/mnt/sdcard/Camera00/event/${ymd(d).slice(0, 6)}/${ymd(d)}/${id}.jpg`,
++    time_zone: "+0100",
++  };
++}
++const crop = (id, detection_type, picture_id) => ({
++  record_id: id,
++  detection_type,
++  picture_id,
++  crop_path: `/x/${picture_id}.jpg`,
++});
++
++/** A plaintext 1306 reply as the camera sends it: JSON text, NUL-terminated, split over two frames. */
++function emitReply(session, doc) {
++  const text = Buffer.from(JSON.stringify(doc) + "\0");
++  const cut = Math.floor(text.length / 2);
++  for (const part of [text.subarray(0, cut), text.subarray(cut)])
++    setImmediate(() => session.emit("data", { commandId: 1306, channel: 0, signCode: 0, data: part, raw: part }));
++}
++
++/** A fake indoor camera session answering level-2 day/record reads from `byDay`. */
++function indoorSession(byDay) {
++  const s = Object.assign(new EventEmitter(), {
++    isConnected: true,
++    reads: [],
++    queryRecordPage: async () => {
++      throw new Error("no encrypted reply on this camera");
++    },
++    sendControlLevel2(cmd, channel, accountId, payload, mValue3) {
++      s.reads.push({ cmd, channel, accountId, payload, mValue3 });
++      const q = payload.payload;
++      if (payload.cmd === 10008) {
++        const days = Object.keys(byDay).filter((d) => d >= q.start_date && d <= q.end_date);
++        emitReply(s, { mIntRet: 0, data: days.map((d) => ({ days: d })) });
++      } else if (payload.cmd === 10017) {
++        assert.equal(q.start_date, q.end_date, "10017 answers one day at a time");
++        const day = byDay[q.start_date] ?? { recs: [], crops: [] };
++        emitReply(s, {
++          mIntRet: 0,
++          data: JSON.stringify([
++            { table_name: "history_record_info", payload: day.recs },
++            { table_name: "record_crop_picture_info", payload: day.crops },
++          ]),
++        });
++      }
++      return true;
++    },
++  });
++  return s;
++}
++
++async function setup(session, { devices } = {}) {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "indoor-events-"));
++  const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw" });
++  const state = createState();
++  state.flags.ready = true;
++  const t = { dir, muxed: [] };
++  const eufy = {
++    getDevices: async () =>
++      devices ?? [
++        {
++          sn: SN,
++          model: "T8W11C",
++          deviceClass: "camera",
++          stationSn: SN,
++          channel: 0,
++          p2pDid: DID,
++          raw: { device_channel: 0, member: { admin_user_id: ADMIN } },
++        },
++      ],
++    getP2pSessions: () => new Map([[SN, session]]),
++  };
++  const muxClip = async (clip, out) => {
++    t.muxed.push(clip);
++    await fs.promises.writeFile(out, Buffer.from("MP4"));
++  };
++  const ctx = { ...config, state, eufy, eventImageDir: dir, eventLog: () => {}, broadcast: () => {}, muxClip };
++  Object.assign(ctx, createStationEvents(ctx));
++  const handler = createHttpHandler(ctx);
++  const server = http.createServer((req, res) => void handler(req, res));
++  await new Promise((r) => server.listen(0, "127.0.0.1", r));
++  t.port = server.address().port;
++  t.close = () => {
++    server.closeAllConnections();
++    fs.rmSync(dir, { recursive: true, force: true });
++    return new Promise((r) => server.close(r));
++  };
++  return t;
++}
++
++function get(t, p) {
++  return new Promise((resolve, reject) => {
++    http
++      .get({ host: "127.0.0.1", port: t.port, path: p }, (res) => {
++        const chunks = [];
++        res.on("data", (c) => chunks.push(c));
++        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
++      })
++      .on("error", reject);
++  });
++}
++
++test("eventTags: indoor triggers 2 motion / 4 sound, then each crop's detection; the doorbell keeps its own codes", () => {
++  assert.deepEqual(eventTags({ trigger_type: 2 }, [], { indoor: true }), ["motion"]);
++  assert.deepEqual(
++    eventTags({ trigger_type: 4 }, [{ detection_type: 8 }, { detection_type: 2 }, { detection_type: 128 }], {
++      indoor: true,
++    }),
++    ["sound", "pet", "person"],
++  );
++  assert.deepEqual(eventTags({ trigger_type: 4 }, [{ detection_type: 128 }], { indoor: true }), ["sound"]);
++  assert.deepEqual(eventTags({ trigger_type: 2 }, [{ detection_type: 4 }], { indoor: true }), ["motion", "vehicle"]);
++  assert.deepEqual(eventTags({ trigger_type: 2 }, [{ detection_type: 10 }], { indoor: true }), [
++    "motion",
++    "person",
++    "pet",
++  ]);
++  assert.deepEqual(
++    eventTags({ trigger_type: 99 }, [{ detection_type: 16 }], { indoor: true }),
++    ["motion"],
++    "unknown codes",
++  );
++  // Doorbell on its chime: 8 ring, 4 motion; its kind (person from a crop) is a tag too.
++  assert.deepEqual(eventTags({ trigger_type: 8 }), ["ring"]);
++  assert.deepEqual(eventTags({ video_type: 1000 }), ["ring"]);
++  assert.deepEqual(eventTags({ trigger_type: 4 }, [{ detection_type: 2 }]), ["motion", "person"]);
++  assert.deepEqual(eventTags({ trigger_type: 1 }, [{ person_id: 3 }]), ["person"]);
++  assert.deepEqual(eventTags({ trigger_type: 1 }), ["motion"]);
++});
++
++test("cropListsOf keeps every crop row of a record in order, once", () => {
++  const lists = cropListsOf([
++    { table_name: "history_record_info", payload: [{ record_id: 1 }] },
++    { table_name: "record_crop_picture_info", payload: [crop(1, 8, 11), crop(1, 2, 12), crop(2, 128, 21)] },
++    { table_name: "record_crop_picture_info", payload: [crop(1, 8, 11)] },
++  ]);
++  assert.deepEqual(
++    lists.get(1).map((c) => c.detection_type),
++    [8, 2],
++  );
++  assert.equal(lists.get(2).length, 1);
++});
++
++test("replyDocs finds whole JSON objects in joined frame text, braces in strings included", () => {
++  assert.deepEqual(replyDocs('{"a":"}{"}{"mIntRet":0,"data":[]}{"b":'), [{ a: "}{" }, { mIntRet: 0, data: [] }]);
++});
++
++test("readDbLevel2: a non-zero mIntRet throws, a bare ack is no rows, and no level-2 key says so", async () => {
++  const s = new EventEmitter();
++  s.sendControlLevel2 = (cmd, ch, acc, payload, mValue3) => {
++    assert.equal(cmd, 1306);
++    assert.equal(mValue3, 0);
++    assert.equal(payload.table, "history_record_info");
++    assert.match(payload.transaction, /^\d+$/);
++    emitReply(s, payload.cmd === 1 ? { mIntRet: -104 } : { mIntRet: 0 });
++    return true;
++  };
++  await assert.rejects(readDbLevel2(s, { accountId: "a", innerCmd: 1, query: {} }), /-104/);
++  const empty = await readDbLevel2(s, { accountId: "a", innerCmd: 2, query: {}, ackGraceMs: 50 });
++  assert.deepEqual(empty.data, []);
++  s.sendControlLevel2 = () => false;
++  await assert.rejects(readDbLevel2(s, { accountId: "a", innerCmd: 2, query: {} }), (e) => e.noLevel2 === true);
++});
++
++test("/events on the indoor camera: 10008 for the days, 10017 per day, events with tags and 14-digit ids", async () => {
++  const t1 = rec(today, "12:49:17", 24, 2);
++  const t2 = rec(today, "12:49:39", 67, 4);
++  const t3 = rec(today, "12:50:56", 14, 4);
++  const y1 = rec(yesterday, "08:15:00", 10, 2);
++  const session = indoorSession({
++    [ymd(today)]: {
++      recs: [t1, t2, t3],
++      crops: [
++        crop(t2.record_id, 8, 1),
++        crop(t2.record_id, 2, 2),
++        crop(t2.record_id, 128, 3),
++        crop(t3.record_id, 128, 4),
++      ],
++    },
++    [ymd(yesterday)]: { recs: [y1], crops: [] },
++  });
++  const t = await setup(session);
++  try {
++    const r = await get(t, `/events/${SN}?days=7`);
++    assert.equal(r.status, 200, r.body.toString());
++    const { events } = JSON.parse(r.body);
++    assert.deepEqual(
++      events.map((e) => [e.id, e.kind, e.tags, e.seconds]),
++      [
++        [t3.record_id, "sound", ["sound"], 14],
++        [t2.record_id, "sound", ["sound", "pet", "person"], 67],
++        [t1.record_id, "motion", ["motion"], 24],
++        [y1.record_id, "motion", ["motion"], 10],
++      ],
++    );
++    assert.equal(String(events[0].id).length, 14);
++    assert.equal(events[0].video, `/event-video/${SN}/${t3.record_id}`);
++    assert.equal(events[0].start, t3.start_time, "start stays the camera's local time string");
++
++    const [days, ...perDay] = session.reads;
++    assert.equal(days.payload.cmd, 10008);
++    assert.equal(days.accountId, ADMIN);
++    assert.equal(days.channel, 0);
++    assert.deepEqual(Object.keys(days.payload.payload).sort(), [
++      "ai_type",
++      "detection_type",
++      "end_date",
++      "event_type",
++      "flag",
++      "start_date",
++      "storage_cloud",
++      "trigger_type",
++    ]);
++    assert.deepEqual(
++      perDay.map((x) => [
++        x.payload.cmd,
++        x.payload.payload.start_date,
++        x.payload.payload.start_time,
++        x.payload.payload.count,
++      ]),
++      [
++        [10017, ymd(today), "0", 100],
++        [10017, ymd(yesterday), "0", 100],
++      ],
++      "one 10017 per listed day, newest day first",
++    );
++  } finally {
++    await t.close();
++  }
++});
++
++test("/event-video on the indoor camera: media on channel 101, keyframes opened with the camera's own key", async () => {
++  const ev = rec(today, "12:50:56", 14, 4);
++  const session = indoorSession({ [ymd(today)]: { recs: [ev], crops: [] } });
++  const key = Buffer.from(getImageKey(SN, DID, CODE), "utf-8").subarray(0, 16);
++  const frame = (keyframe, ts, body, signCode) => {
++    const h = Buffer.alloc(22);
++    h.writeUInt32LE(body.length, 0);
++    h[4] = keyframe ? 1 : 0;
++    h.writeUInt16LE(15, 8);
++    h.writeBigUInt64LE(BigInt(ts), 14);
++    return { commandId: 1300, channel: 101, dataType: 3, signCode, raw: Buffer.concat([h, body]) };
++  };
++  const plainKey = Buffer.alloc(160, 0x11);
++  plainKey.writeUInt32BE(1, 0);
++  plainKey[4] = 0x67;
++  const sealed = Buffer.from(plainKey);
++  const c = createCipheriv("aes-128-ecb", key, null);
++  c.setAutoPadding(false);
++  Buffer.concat([c.update(sealed.subarray(0, 128)), c.final()]).copy(sealed, 0);
++  const pFrame = Buffer.from([0, 0, 0, 1, 0x41, 1, 2, 3]);
++  session.sendStringPairCommand = (cmd, filePath, accountId, channel) => {
++    if (cmd !== 1024) return;
++    assert.equal(filePath, ev.storage_path);
++    assert.equal(accountId, ADMIN);
++    assert.equal(channel, 0);
++    const reply = Buffer.alloc(36);
++    reply.write(CODE, 4, "latin1");
++    setImmediate(() => {
++      session.emit("data", { commandId: 1024, channel: 0, raw: reply });
++      session.emit("data", frame(true, 1_765_000_000_000, sealed, 1));
++      session.emit("data", frame(false, 1_765_000_000_066, pFrame, 0));
++      session.emit("data", frame(false, 1_765_000_000_133, pFrame, 0));
++      session.emit("data", { commandId: 1300, channel: 0, dataType: 1, signCode: 0, raw: Buffer.alloc(30) }); // live view: not this
++      session.emit("data", { commandId: 1304, channel: 0 });
++    });
++  };
++  const t = await setup(session);
++  try {
++    const r = await get(t, `/event-video/${SN}/${ev.record_id}`);
++    assert.equal(r.status, 200, r.body.toString());
++    assert.equal(r.headers["content-type"], "video/mp4");
++    assert.equal(t.muxed.length, 1);
++    const { video } = t.muxed[0];
++    assert.equal(video.length, plainKey.length + 2 * pFrame.length);
++    assert.deepEqual(video.subarray(0, plainKey.length), plainKey, "the keyframe decrypts to a start code + SPS");
++  } finally {
++    await t.close();
++  }
++});
++
++test("ids up to 14 digits are accepted, longer ones refused before the camera is asked", async () => {
++  const session = indoorSession({});
++  const t = await setup(session);
++  try {
++    assert.equal((await get(t, `/event-video/${SN}/123456789012345`)).status, 400);
++    assert.equal((await get(t, `/event-thumb/${SN}/123456789012345`)).status, 400);
++    assert.equal(session.reads.length, 0);
++    assert.equal((await get(t, `/event-video/${SN}/20261211125056`)).status, 404, "a 14-digit id is looked up");
++  } finally {
++    await t.close();
++  }
++});

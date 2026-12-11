@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0-audio.3
+
+- The standalone indoor camera's recordings (Indoor Cam C220, T8W11; the camera is its own station). Fourth patch,
+  `src/continuous.mjs` and changes to `src/station-events.mjs`:
+  - `GET /events/<serial>` now lists its event recordings. It ignores the SDK's database query, so it is read the
+    way it answers: level-2, often in plaintext, one day at a time (10008 for the days, then 10017 per day).
+    `/event-video` takes its media from channel 101; a picture it doesn't serve is a 404.
+  - Every event has `tags` (motion, sound, person, pet, vehicle, ring): what started it, then what was seen in it.
+    The indoor camera's `kind` is its first tag; the doorbell's `kind` is unchanged. Ids can have 14 digits.
+  - `GET /timeline/<serial>?from=<s>&to=<s>`: the continuous recording's spans (at most 7 days per request).
+  - `GET /playback/<serial>?start=<s>&seconds=5..120&speed=1|4`: an mp4 of any moment of it, with range requests
+    and `X-Clip-Start`/`X-Clip-End` (Unix ms of its first and last frame). One at a time per camera (409 while
+    another runs), kept 10 minutes.
+  - `GET /recording-status/<serial>`: whether continuous recording, motion and sound detection and audio
+    recording are on, from the settings the camera reports when it connects, and the card's free MB.
+  - Only read requests: the timeline and playback requests are checked before every send, and nothing writes to
+    the camera or its card. Other cameras answer 404 `{"error":"unsupported"}`. 433 bridge tests pass.
+
 ## 0.9.0-audio.2
 
 - The Connectivity sensors of a T8210C doorbell and a T8W11C indoor camera are back. eufy-sdk 0.6.0 reads

@@ -2,9 +2,9 @@
 
 A local copy of the official [eufy-sdk bridge](https://github.com/mega-yfue/ha-eufy-sdk-addon) Home
 Assistant app, with patches on top: **push-to-talk through a camera's speaker**, **door event recordings** (the
-station's event list, each event's picture and its video), and the `deviceStatus` name that keeps two
-cameras' Connectivity sensors. It runs instead of the official
-app, not beside it.
+station's event list, each event's picture and its video), the `deviceStatus` name that keeps two
+cameras' Connectivity sensors, and **the indoor camera's recordings** (its events, and its continuous recording's
+timeline and playback). It runs instead of the official app, not beside it.
 
 Live sound from the cameras isn't patched: the official bridge has it since 0.8.0 (app 0.9.0), as
 `/audio/<serial>`, a second go2rtc source re-encoded to Opus for WebRTC.
@@ -21,6 +21,11 @@ them. The official bridge's `/recordings` (0.8.0) covers a HomeBase 3's recordin
 name, without pictures or kinds. A Chime T8020 holding a T8210 doorbell's events needs the station's own event
 list over several days.
 
+**Indoor camera recordings.** A standalone Indoor Cam C220 (T8W11) records continuously to its card, and the eufy
+app shows that recording as a timeline to play from. The bridge had no way to read it, and the door event routes
+didn't work for this camera: it answers the database only in its own way, and sends its videos on another
+channel.
+
 ## What it changes
 
 All changes are in the bridge (`/app` in the image). The file is `runtime.patch`: the patches in `../patches/`
@@ -31,10 +36,12 @@ minus their tests.
 | `src/talkback-route.mjs`, new | `POST /talk/<serial>?format=s16le\|alaw`: plays the streamed body through the camera's speaker. It encodes with ffmpeg to AAC-LC 16 kHz and only works during a live view (an open `/stream`), so it never wakes a camera. |
 | `src/config.mjs` | `BRIDGE_TALK_ALLOW` lists who may talk; the default is loopback and the Supervisor network `172.30.32.0/23`. The bridge's HTTP has no auth, and LAN devices must not be able to speak through the door. |
 | `src/station-events.mjs`, new | `GET /events/<serial>?days=7`: the camera's recorded events from its station's database (newest first: start, end, length, ring/person/motion). `GET /event-thumb/<serial>/<id>`: each event's picture (cached, newest 300 per camera). `GET /event-video/<serial>/<id>`: its video as an mp4 with range requests (cached, newest 30), downloaded from the station with its keyframes decrypted (eufy-sdk issue #385), so no cipher key or owner account is needed. |
+| `src/station-events.mjs`, changed by the fourth patch | The same routes for a standalone indoor camera (T8W11): it is read level-2, one day at a time (10008 for the days, then 10017 per day), and its videos come on channel 101. Every event gets `tags` (motion, sound, person, pet, vehicle, ring) from its trigger and its crop-picture rows; the indoor camera's `kind` is its first tag. |
+| `src/continuous.mjs`, new | The indoor camera's continuous recording, with the eufy app's commands (6000/6001). `GET /timeline/<serial>?from=<s>&to=<s>`: its recorded spans (at most 7 days). `GET /playback/<serial>?start=<s>&seconds=5..120&speed=1\|4`: an mp4 of any moment, with range requests and `X-Clip-Start`/`X-Clip-End` (Unix ms), one at a time per camera. `GET /recording-status/<serial>`: whether continuous recording, motion and sound detection and audio recording are on, from the settings the camera reports when it connects, and the card's free MB. Every request is checked before it is sent: only these reads pass, and nothing writes to the camera or its card. Other cameras answer 404. |
 | `src/http-routes.mjs`, `server.mjs` | Wire the routes in. |
 | `src/device-view.mjs` | Reports param 1131 as `deviceStatus` where a model's own property table leaves it unnamed (`unknown_1131` on a T8210C doorbell and a T8W11C indoor camera under eufy-sdk 0.6.0). The integration only creates a device's Connectivity sensor when `deviceStatus` is present, so without this those two cameras lose it. |
 
-The bridge's test suite passes with the patches: 410 tests, 13 of them new.
+The bridge's test suite passes with the patches: 433 tests, 36 of them new.
 
 ### Why talk-back doesn't go through go2rtc
 
@@ -44,7 +51,8 @@ go2rtc pulls the bridge over RTSP, so a browser's microphone can't reach the bri
 
 Instead, a small Home Assistant integration (`eufy_talk`, kept in the owner's home-setup project) takes microphone audio over
 Home Assistant's websocket and streams it to `/talk`. A Talk button in a dashboard page sends it. The same
-integration serves the door event list, pictures and videos to the dashboard.
+integration serves the door event list, pictures and videos, and the indoor camera's timeline and clips, to the
+dashboard.
 
 ## Updating when the official app updates
 
@@ -59,7 +67,7 @@ running the current version.
 ## When the changes land upstream
 
 Pull requests to [ha-eufy-sdk-bridge](https://github.com/mega-yfue/ha-eufy-sdk-bridge) are planned.
-Once a released version includes all three:
+Once a released version includes all four:
 
 1. Stop this app and set it not to start on boot.
 2. Install and start the official app.

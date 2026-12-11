@@ -1,8 +1,8 @@
 # eufy-sdk bridge (patched)
 
 A Home Assistant app repository with one app: the official
-[eufy-sdk bridge](https://github.com/mega-yfue/ha-eufy-sdk-addon) plus **push-to-talk** and **door event
-recordings**. The app's [README](eufy_sdk_bridge_patched/README.md) explains why the patches exist and
+[eufy-sdk bridge](https://github.com/mega-yfue/ha-eufy-sdk-addon) plus **push-to-talk**, **door event
+recordings** and **the indoor camera's recordings**. The app's [README](eufy_sdk_bridge_patched/README.md) explains why the patches exist and
 what they change; [HISTORY.md](HISTORY.md) has what changed when.
 
 This is a stopgap. The changes are meant for the official
@@ -27,6 +27,7 @@ once a release includes them.
 | `patches/0001-Push-to-talk-…patch` | Push-to-talk (`/talk`, `BRIDGE_TALK_ALLOW`), tests included. |
 | `patches/0002-Door-event-recordings-…patch` | Door event recordings (`/events`, `/event-thumb`, `/event-video`), tests included. |
 | `patches/0003-Report-param-1131-…patch` | Param 1131 as `deviceStatus` where a model's table leaves it unnamed, so the integration keeps those cameras' Connectivity sensors. Tests included. |
+| `patches/0004-Indoor-camera-recordings-…patch` | The standalone indoor camera's recordings: its events (with `tags`), and its continuous recording (`/timeline`, `/playback`, `/recording-status`). Tests included. |
 | | The patches apply in order with `git am` on the official bridge; `runtime.patch` is all of them minus tests. They're what goes upstream. |
 | `scripts/check-upstream.sh` | Checks the official app for a new version, applies the patches to its bridge, runs the bridge's tests and builds the app. |
 | `scripts/make-app-config.py` | Writes the app's `config.yaml` from the official one. |
