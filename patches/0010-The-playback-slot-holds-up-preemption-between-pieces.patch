@@ -1,0 +1,451 @@
+From a0b95add8aa6aa7c14fb455359423ca65b044e81 Mon Sep 17 00:00:00 2001
+From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:59:20 +0100
+Subject: [PATCH] The playback slot holds up: preemption between pieces, paused
+ streams, event downloads
+
+A review of the playback slot (patches 0006-0009) found these, fixed here:
+
+- A stream waiting between pieces (its normal state, with a minute buffered ahead) noticed a preemption only when
+  its next piece reached the DB lock, so a clip or a new stream from another viewer waited up to about 30 s. The
+  stream now ends "preempted" as soon as its slot is taken.
+- A playlist reload counted as watching. Players reload a live playlist while paused, so an open player held the
+  camera until it closed: an export starved, and an event download waited for it without bound. Only segment
+  requests (and a stop) count now; a paused stream ends "idle" and the player starts a new one when it resumes.
+- An event download waited for the slot to be idle but didn't take it, so an export resuming in the same tick could
+  start a piece while the download sent 1024, and the two mixed their frames. The download now claims the slot
+  (kind "download"): it stops a clip or stream (the viewer asked for it), pauses an export, and nothing starts
+  while it runs; a stream no longer preempts it.
+- The DB lock could be held for a settle beyond hardMs (a clip's handed-over turn, an export piece): the turn and
+  the piece now end settleMaxMs early.
+- An abort that came while a finished playback settled threw the result away; it's kept now.
+- Bridge shutdown stopped only streams; clips and export pieces still playing now get their stop too
+  (slots.stopAll).
+---
+ server.mjs                    |  1 +
+ src/continuous.mjs            | 25 +++++++++++++---
+ src/playback-export.mjs       |  3 +-
+ src/playback-stream.mjs       | 28 ++++++++++++------
+ src/station-events.mjs        | 21 ++++++++++++--
+ test/continuous.test.mjs      |  3 +-
+ test/indoor-events.test.mjs   | 54 +++++++++++++++++++++++++++++++++--
+ test/playback-slot.test.mjs   | 44 ++++++++++++++++++++++++++++
+ test/playback-stream.test.mjs | 44 ++++++++++++++++++++++++++++
+ 9 files changed, 205 insertions(+), 18 deletions(-)
+
+diff --git a/server.mjs b/server.mjs
+index 35ed484..9124742 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -158,6 +158,7 @@ async function shutdown() {
+   timers.recordings = timers.recordingsMidnight = null; // a sweep still finishing plans no further read
+   flags.go2rtcProc?.kill();
+   await ctx.stopPlaybackStreams?.(); // each camera playback gets its stop
++  await ctx.playbackSlots?.stopAll?.(); // and the clips and export pieces still playing
+   await closeStreamClients();
+   await ctx.stopSolix?.();
+   await eufy.disconnect?.();
+diff --git a/src/continuous.mjs b/src/continuous.mjs
+index ba2d83b..de5c565 100644
+--- a/src/continuous.mjs
++++ b/src/continuous.mjs
+@@ -466,7 +466,8 @@ export async function playRecording(
+   let ended = "done";
+   if (signal?.aborted) return { ...CANCELLED, settle };
+   const onAbort = () => {
+-    ended = "cancelled";
++    // (an abort while the stopped playback settles keeps what it got: the camera is stopped already)
++    if (!stoppedAt) ended = "cancelled";
+   };
+   signal?.addEventListener?.("abort", onAbort);
+   dropUntilCode = unsettled.delete(session);
+@@ -545,7 +546,7 @@ export async function playRecording(
+  * playRecording has answered (i.e. after the stop was sent and the camera settled).
+  *
+  *   claim(sn, { kind, key, preempt }) → { signal, release } | { busy: { kind, key } } | { superseded: true }
+- *     kind: "clip" | "stream" | "export" (free text, for logs and busy answers); key: what is played (for logs).
++ *     kind: "clip" | "stream" | "export" | "download" (free text, for logs and busy answers); key: what is played (for logs).
+  *     preempt: false (the default) answers `busy` while another holds the slot; true, or a function (holder) →
+  *     boolean, aborts the holder (its signal fires) and waits until it released, then takes the slot. Of several
+  *     claims waiting at once only the newest goes on; the older ones answer `superseded`.
+@@ -553,6 +554,11 @@ export async function playRecording(
+  *   holder(sn) → { kind, key, since } | undefined
+  *   idle(sn) → a promise that resolves once nobody holds the camera's slot, nor waits to take it over (the slot
+  *     passes from a preempted holder to the claim that preempted it without being idle in between).
++ *   stopAll(maxMs) → bridge shutdown: aborts every holder and waits for their release, at most maxMs.
++ *
++ * Who preempts whom: a clip takes the camera from a clip, a stream or an export; a stream from all but an event
++ * download; an event download (1024, which can't be stopped halfway) from all; an export from none (it waits and
++ * resumes where it was).
+  */
+ export function createPlaybackSlots({ log = () => {} } = {}) {
+   const slots = new Map(); // sn -> { kind, key, since, controller, released: Promise, resolve }
+@@ -607,7 +613,15 @@ export function createPlaybackSlots({ log = () => {} } = {}) {
+       if (waiting.get(sn)) await new Promise((r) => setImmediate(r));
+     }
+   }
+-  return { claim, holder, idle };
++  /** Bridge shutdown: every holder is told to stop (its camera gets the stop); waits for them, at most `maxMs`. */
++  async function stopAll(maxMs = 3000) {
++    const held = [...slots.values()];
++    for (const s of held) s.controller.abort();
++    let timer;
++    await Promise.race([Promise.all(held.map((s) => s.released)), new Promise((r) => (timer = setTimeout(r, maxMs)))]);
++    clearTimeout(timer);
++  }
++  return { claim, holder, idle, stopAll };
+ }
+ 
+ /** A param value as on/off: numbers, "0"/"1", booleans, and base64 JSON ("ey…") like {"enable":1}. Else null. */
+@@ -808,7 +822,10 @@ export function createContinuous(ctx) {
+         turns.delete(stationSn);
+         offer.take(run);
+       } else {
+-        lock(() => run({ ends: Date.now() + t.hardMs, at: Date.now(), handedOver: false })).catch(reject);
++        // (the last playback's settle comes after the turn's end: the lock is held at most hardMs)
++        lock(() => run({ ends: Date.now() + t.hardMs - t.settleMaxMs, at: Date.now(), handedOver: false })).catch(
++          reject,
++        );
+       }
+     });
+   }
+diff --git a/src/playback-export.mjs b/src/playback-export.mjs
+index 8802b2f..a212146 100644
+--- a/src/playback-export.mjs
++++ b/src/playback-export.mjs
+@@ -321,7 +321,8 @@ export function createExports(ctx) {
+               fallbackMs: timings.fallbackMs,
+               settleQuietMs: timings.settleQuietMs,
+               settleMaxMs: timings.settleMaxMs,
+-              deadline: Date.now() + (timings.hardMs ?? 45_000),
++              // (its settle comes after the deadline: the lock is held at most hardMs)
++              deadline: Date.now() + (timings.hardMs ?? 45_000) - (timings.settleMaxMs ?? 2_000),
+               signal: AbortSignal.any([slot.signal, job.cancel.signal]),
+               sink,
+               log: (line) => log(`/export ${job.sn} ${job.id}: ${line}`),
+diff --git a/src/playback-stream.mjs b/src/playback-stream.mjs
+index c345c5e..9796e3b 100644
+--- a/src/playback-stream.mjs
++++ b/src/playback-stream.mjs
+@@ -307,6 +307,10 @@ export function createPlaybackStreams(ctx) {
+   async function run(st, cam, slot) {
+     const ct = ctx.continuousTimings ?? {}; // (read now: continuous.mjs is wired next to this module)
+     const signal = AbortSignal.any([slot.signal, st.stop.signal]);
++    // Another playback took the camera: the stream ends at once, also while it waits between pieces.
++    const onPreempt = () => end(st, "preempted");
++    if (slot.signal.aborted) onPreempt();
++    else slot.signal.addEventListener("abort", onPreempt, { once: true });
+     const seg = createSegmenter({
+       speed: st.speed,
+       timings: t,
+@@ -400,6 +404,7 @@ export function createPlaybackStreams(ctx) {
+       st.failure ??= { status: 502, error: "the stream failed" };
+       end(st, "error");
+     } finally {
++      slot.signal.removeEventListener("abort", onPreempt);
+       slot.release(); // after playRecording answered: the stop was sent and the camera settled
+       wake(st);
+     }
+@@ -419,10 +424,11 @@ export function createPlaybackStreams(ctx) {
+       return { status: 409, error: "an event download is running on this camera" };
+     if (!ctx.continuousSession?.(cam)) return { status: 503, error: "the camera is not connected" };
+     const id = randomBytes(8).toString("hex");
+-    // The camera's playback slot. Policy: a stream takes it from a clip, another stream or an export.
++    // The camera's playback slot. Policy: a stream takes it from a clip, another stream or an export, never from an
++    // event download (that can't be stopped halfway).
+     const slots = ctx.playbackSlots;
+     const slot = slots
+-      ? await slots.claim(cam.stationSn, { kind: "stream", key: id, preempt: true })
++      ? await slots.claim(cam.stationSn, { kind: "stream", key: id, preempt: (h) => h.kind !== "download" })
+       : { signal: new AbortController().signal, release() {} };
+     if (slot.superseded) return { status: 409, error: "replaced by a newer playback", cancelled: true };
+     if (slot.busy) return { status: 409, error: `another playback is running on this camera (${slot.busy.kind})` };
+@@ -473,17 +479,23 @@ export function createPlaybackStreams(ctx) {
+     return failure;
+   }
+ 
+-  /** The stream `id` of camera `sn`, noting that its viewer asked for something. */
+-  function streamFor(sn, id) {
++  /**
++   * The stream `id` of camera `sn`. `watching` (a segment asked for, or a stop) counts as its viewer being there; a
++   * playlist reload doesn't, since players reload a live playlist while paused, and a paused player must not keep the
++   * camera from everyone else. A paused stream so ends "idle" after viewerIdleMs, and the panel starts a new one from
++   * its clock when playback resumes.
++   */
++  function streamFor(sn, id, watching = false) {
+     const st = ID_RE.test(String(id)) ? streams.get(id) : undefined;
+     if (!st || st.sn !== sn) return undefined;
+-    st.lastAsk = Date.now();
+-    st.firstAsk ||= st.lastAsk;
++    const now = Date.now();
++    st.firstAsk ||= now;
++    if (watching || !st.lastAsk) st.lastAsk = now;
+     return st;
+   }
+ 
+   function stopPlaybackStream(sn, id) {
+-    const st = streamFor(sn, id);
++    const st = streamFor(sn, id, true);
+     if (!st) return { status: 404, error: "no such stream" };
+     remove(st, "stopped");
+     return { status: 200, body: { stopped: id, segments: st.segments.length } };
+@@ -502,7 +514,7 @@ export function createPlaybackStreams(ctx) {
+     if (extra !== undefined) return { status: 404, error: "no such stream" };
+     if ((method === "POST" && name === "stop") || (method === "DELETE" && !name)) return stopPlaybackStream(sn, id);
+     if (method !== "GET" && method !== "HEAD") return { status: 405, error: "GET" };
+-    const st = streamFor(sn, id);
++    const st = streamFor(sn, id, name !== "index.m3u8");
+     if (!st) return { status: 404, error: "no such stream" };
+     if (name === "index.m3u8") {
+       const shown = shownSegments(st);
+diff --git a/src/station-events.mjs b/src/station-events.mjs
+index e54c572..d3fd1b5 100644
+--- a/src/station-events.mjs
++++ b/src/station-events.mjs
+@@ -578,6 +578,20 @@ export function createStationEvents(ctx) {
+     }
+   }
+ 
++  /** The station's playback slot for an event download, once whatever held it has stopped and settled. */
++  async function claimForDownload(stationSn, key) {
++    const slots = ctx.playbackSlots;
++    if (!slots) {
++      await ctx.playbackFor?.(stationSn);
++      return { release() {} };
++    }
++    for (;;) {
++      const slot = await slots.claim(stationSn, { kind: "download", key, preempt: true });
++      if (!slot.busy && !slot.superseded) return slot;
++      await slots.idle(stationSn); // a newer claim came first: it goes, then this one tries again
++    }
++  }
++
+   /** One event's video as an mp4 file path (built once, then cached), or `{ status, error }`. */
+   async function eventVideo(sn, id) {
+     if (!SN_RE.test(String(sn)) || !ID_RE.test(String(id))) return { status: 400, error: "bad request" };
+@@ -600,13 +614,16 @@ export function createStationEvents(ctx) {
+           if (!st.session) return st;
+           const previous = downloads.get(st.stationSn) ?? Promise.resolve();
+           const download = async () => {
+-            // A continuous playback on this camera streams on the same media channel: let it finish first.
+-            await ctx.playbackFor?.(st.stationSn);
++            // A continuous playback on this camera streams on the same media channel. The download takes the camera's
++            // playback slot: a clip or stream on it is stopped (the viewer asked for this download), an export pauses
++            // and resumes afterwards, and none of them can start while it runs.
++            const slot = await claimForDownload(st.stationSn, `${sn}/${id}`);
+             downloading.add(st.stationSn);
+             try {
+               return await downloadRecording(st, filePath);
+             } finally {
+               downloading.delete(st.stationSn);
++              slot.release();
+             }
+           };
+           const run = previous.then(download, download);
+diff --git a/test/continuous.test.mjs b/test/continuous.test.mjs
+index ed4feb2..d8964cc 100644
+--- a/test/continuous.test.mjs
++++ b/test/continuous.test.mjs
+@@ -764,7 +764,8 @@ test("/playback: asking again for a clip a stream just cancelled plays it again,
+ 
+ test("/playback: the clip that replaces a cancelled one plays in its DB-lock turn, unless too little is left", async () => {
+   const s = playingCamera({ everyMs: 3 });
+-  const t = await setup(s, { settleQuietMs: 50 }, { lock: dbLock() });
++  // (settleMaxMs short: a turn is hardMs minus it, and hardMs is only 5 s here)
++  const t = await setup(s, { settleQuietMs: 50, settleMaxMs: 300 }, { lock: dbLock() });
+   try {
+     // A jump while a minute plays: another station's read queued meanwhile waits until the jump's clip is done.
+     const a = get(t, `/playback/${SN}?start=1765000100&seconds=60`);
+diff --git a/test/indoor-events.test.mjs b/test/indoor-events.test.mjs
+index 22f4af8..fb25f6c 100644
+--- a/test/indoor-events.test.mjs
++++ b/test/indoor-events.test.mjs
+@@ -18,6 +18,7 @@ import { getImageKey } from "@mega-yfue/eufy-sdk";
+ 
+ import { loadConfig } from "../src/config.mjs";
+ import { createState } from "../src/state.mjs";
++import { createPlaybackSlots } from "../src/continuous.mjs";
+ import { createStationEvents, eventTags, readDbLevel2, replyDocs, cropListsOf } from "../src/station-events.mjs";
+ 
+ process.env.BRIDGE_STREAM_CONSUMER_LOG_MS = "0";
+@@ -98,7 +99,7 @@ function indoorSession(byDay) {
+   return s;
+ }
+ 
+-async function setup(session, { devices } = {}) {
++async function setup(session, { devices, extra = {} } = {}) {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "indoor-events-"));
+   const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw" });
+   const state = createState();
+@@ -123,7 +124,16 @@ async function setup(session, { devices } = {}) {
+     t.muxed.push(clip);
+     await fs.promises.writeFile(out, Buffer.from("MP4"));
+   };
+-  const ctx = { ...config, state, eufy, eventImageDir: dir, eventLog: () => {}, broadcast: () => {}, muxClip };
++  const ctx = {
++    ...config,
++    state,
++    eufy,
++    eventImageDir: dir,
++    eventLog: () => {},
++    broadcast: () => {},
++    muxClip,
++    ...extra,
++  };
+   Object.assign(ctx, createStationEvents(ctx));
+   const handler = createHttpHandler(ctx);
+   const server = http.createServer((req, res) => void handler(req, res));
+@@ -328,6 +338,46 @@ test("/event-video on the indoor camera: media on channel 101, keyframes opened
+   }
+ });
+ 
++test("/event-video takes the camera's playback slot: a stream on it stops first, an export can't start meanwhile", async () => {
++  const ev = rec(today, "12:50:56", 14, 4);
++  const session = indoorSession({ [ymd(today)]: { recs: [ev], crops: [] } });
++  const slots = createPlaybackSlots();
++  const order = [];
++  let duringDownload;
++  session.sendStringPairCommand = (cmd) => {
++    if (cmd !== 1024) return;
++    order.push("1024");
++    duringDownload = {
++      holder: slots.holder(SN),
++      export: slots.claim(SN, { kind: "export", key: "x", preempt: false }),
++    };
++    const reply = Buffer.alloc(36);
++    reply.write(CODE, 4, "latin1");
++    setImmediate(() => {
++      session.emit("data", { commandId: 1024, channel: 0, raw: reply });
++      session.emit("data", { commandId: 1304, channel: 0 });
++    });
++  };
++  const t = await setup(session, { extra: { playbackSlots: slots } });
++  try {
++    // A stream holds the camera; it stops (and settles) when asked, then releases.
++    const stream = await slots.claim(SN, { kind: "stream", key: "s", preempt: true });
++    stream.signal.addEventListener("abort", () =>
++      setTimeout(() => {
++        order.push("stream released");
++        stream.release();
++      }, 50),
++    );
++    await get(t, `/event-video/${SN}/${ev.record_id}`);
++    assert.deepEqual(order, ["stream released", "1024"], "the download waited for the stream to stop");
++    assert.equal(duringDownload.holder?.kind, "download");
++    assert.equal((await duringDownload.export).busy?.kind, "download", "an export is refused while it runs");
++    assert.equal(slots.holder(SN), undefined, "released after");
++  } finally {
++    await t.close();
++  }
++});
++
+ test("ids up to 14 digits are accepted, longer ones refused before the camera is asked", async () => {
+   const session = indoorSession({});
+   const t = await setup(session);
+diff --git a/test/playback-slot.test.mjs b/test/playback-slot.test.mjs
+index 3bc332f..026724f 100644
+--- a/test/playback-slot.test.mjs
++++ b/test/playback-slot.test.mjs
+@@ -296,3 +296,47 @@ test("playRecording: trailing 6001 frames count as the tail; a settle cut short
+   assert.equal(second.firstMs, T0, "the stale keyframe before the key code was not kept");
+   assert.match(lines.at(-1), /; quiet after .*; dropped 2 frames of the previous playback's tail$/);
+ });
++
++test("playRecording: an abort while the stopped playback settles keeps what it got", async () => {
++  const s = streamingCamera({ everyMs: 10, tail: 5, tailMs: 30 });
++  const ac = new AbortController();
++  const out = await playRecording(s, {
++    ...opts,
++    seconds: 1,
++    signal: ac.signal,
++    settleQuietMs: 100,
++    settleMaxMs: 1000,
++    sink: {
++      frames: 0,
++      get done() {
++        if (this.frames >= 20) setTimeout(() => ac.abort(), 40); // (the abort lands during the settle)
++        return this.frames >= 20;
++      },
++      setCode() {},
++      push() {
++        this.frames++;
++      },
++      result() {
++        return { kept: this.frames };
++      },
++    },
++  });
++  clearInterval(s.tailTimer);
++  assert.ok(ac.signal.aborted, "the abort came");
++  assert.equal(out.cancelled, undefined);
++  assert.ok(out.kept >= 20, "the finished playback's result");
++});
++
++test("the playback slot: stopAll aborts every holder and waits for their release, at most maxMs", async () => {
++  const slots = createPlaybackSlots();
++  const a = await slots.claim("A", { kind: "clip" });
++  const b = await slots.claim("B", { kind: "export" });
++  a.signal.addEventListener("abort", () => setTimeout(() => a.release(), 30));
++  // b never releases: stopAll gives up after maxMs
++  const t0 = Date.now();
++  await slots.stopAll(200);
++  assert.ok(a.signal.aborted && b.signal.aborted);
++  assert.equal(slots.holder("A"), undefined);
++  assert.ok(Date.now() - t0 >= 190 && Date.now() - t0 < 600, `${Date.now() - t0} ms`);
++  b.release();
++});
+diff --git a/test/playback-stream.test.mjs b/test/playback-stream.test.mjs
+index 388a118..a15321d 100644
+--- a/test/playback-stream.test.mjs
++++ b/test/playback-stream.test.mjs
+@@ -623,3 +623,47 @@ test("/hls: the end of the recording ends the playlist; a viewer that went away
+     await t.close();
+   }
+ });
++
++test("/hls: a stream waiting between pieces gives the camera up at once; playlist reloads alone don't keep it", async () => {
++  const cam = recordingCamera(recording(T0, 600));
++  const t = await setup(cam, { aheadMs: 6000, resumeMs: 3000, viewerIdleMs: 60_000, firstRequestMs: 60_000 });
++  try {
++    const { id } = json(await request(t, "POST", `/hls/${SN}?start=${T0 / 1000}`));
++    await until("the first piece to stop", () => stops(cam).length >= 1);
++    await sleep(200);
++    assert.equal(t.ctx.playbackSlots.holder(SN)?.kind, "stream", "the stream holds the camera between pieces");
++    // A paused viewer: the playlist is reloaded, but no segment asked for.
++    const keep = setInterval(() => void request(t, "GET", `/hls/${SN}/${id}/index.m3u8`).catch(() => {}), 100);
++    try {
++      const asked = Date.now();
++      const clip = await request(t, "GET", `/playback/${SN}?start=${T0 / 1000 + 100}&seconds=5`);
++      assert.equal(clip.status, 200);
++      assert.ok(
++        Date.now() - asked < 2500,
++        `the clip didn't wait for the stream's next piece (${Date.now() - asked} ms)`,
++      );
++      const text = (await request(t, "GET", `/hls/${SN}/${id}/index.m3u8`)).body.toString();
++      assert.match(text, /# eufy-ended: preempted\n#EXT-X-ENDLIST\n$/);
++    } finally {
++      clearInterval(keep);
++    }
++  } finally {
++    await t.close();
++  }
++
++  // Reloading the playlist isn't watching: the stream ends "idle" and gives the camera back.
++  const cam2 = recordingCamera(recording(T0, 600));
++  const t2 = await setup(cam2, { aheadMs: 6000, resumeMs: 3000, viewerIdleMs: 400 });
++  try {
++    const { id } = json(await request(t2, "POST", `/hls/${SN}?start=${T0 / 1000}`));
++    const keep = setInterval(() => void request(t2, "GET", `/hls/${SN}/${id}/index.m3u8`).catch(() => {}), 100);
++    try {
++      await until("the paused stream to end idle", () => t2.logs.some((l) => l.includes(`${id}: ended (idle)`)), 3000);
++      await until("the camera to be free", () => !t2.ctx.playbackSlots.holder(SN), 3000);
++    } finally {
++      clearInterval(keep);
++    }
++  } finally {
++    await t2.close();
++  }
++});
+-- 
+2.44.0
+

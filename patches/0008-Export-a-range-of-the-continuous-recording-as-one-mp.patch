@@ -1,0 +1,881 @@
+From 1c92d196dc0f13570d969e8637f81f36145d3ebd Mon Sep 17 00:00:00 2001
+From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:12:24 +0100
+Subject: [PATCH 8/9] Export a range of the continuous recording as one mp4, as
+ a job
+
+POST /export/<sn>?start&end starts a job (at most 30 minutes of footage, ending in
+the past, one per camera); GET /export/<id> answers its progress, GET
+/export/<id>/file the mp4 once done, DELETE /export/<id> cancels it.
+
+The range is played in pieces of at most 90 s of footage, each its own playback
+inside the DB lock and under the 45 s deadline, so neither the lock (shared with
+every station) nor the camera is held for long. Frames go to disk a GOP at a time;
+a piece ends at a keyframe and the next asks the camera for that second and skips
+what comes before that keyframe, so the pieces join without a re-encode and
+without losing or repeating a frame. The file starts with the GOP the start falls
+in and ends with the last frame before the end; gaps in the recording are left
+out and reported. ffmpeg muxes it once, stream copy.
+
+An export never takes the camera from anyone. A clip or a stream may take it from
+an export: the piece in progress drops back to its last whole GOP, the export
+waits (waiting_for: clip / stream) and goes on once the camera has been free for a
+few seconds.
+---
+ server.mjs                    |   2 +
+ src/http-routes.mjs           |  31 +++
+ src/playback-export.mjs       | 409 ++++++++++++++++++++++++++++++++++
+ test/playback-export.test.mjs | 366 ++++++++++++++++++++++++++++++
+ 4 files changed, 808 insertions(+)
+ create mode 100644 src/playback-export.mjs
+ create mode 100644 test/playback-export.test.mjs
+
+diff --git a/server.mjs b/server.mjs
+index 389fcda..7326be9 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -36,6 +36,7 @@ import { createClips } from "./src/clip.mjs";
+ import { createRecordings } from "./src/recordings.mjs";
+ import { createStationEvents } from "./src/station-events.mjs";
+ import { createContinuous } from "./src/continuous.mjs";
++import { createExports } from "./src/playback-export.mjs";
+ import { createRecordingArchive } from "./src/recording-archive.mjs";
+ import { createHttpHandler } from "./src/http-routes.mjs";
+ import { createWsServer } from "./src/ws-server.mjs";
+@@ -88,6 +89,7 @@ Object.assign(
+   createRecordings(ctx),
+   createStationEvents(ctx),
+   createContinuous(ctx),
++  createExports(ctx),
+   createRecordingArchive(ctx),
+ );
+ 
+diff --git a/src/http-routes.mjs b/src/http-routes.mjs
+index 0637fe1..ba2ec66 100644
+--- a/src/http-routes.mjs
++++ b/src/http-routes.mjs
+@@ -541,6 +541,37 @@ export function createHttpHandler(ctx) {
+         "access-control-expose-headers": "X-Clip-Start, X-Clip-End",
+       });
+     }
++    // A range of the continuous recording as one mp4, made by a job (see playback-export.mjs):
++    // POST /export/<sn>?start&end, GET /export/<id>, GET /export/<id>/file, DELETE /export/<id>.
++    if (kind === "export" && sn) {
++      const q = url.searchParams;
++      const id = sn;
++      const sub = url.pathname.split("/")[3];
++      if (req.method === "POST" && !sub) {
++        const r = (await ctx.startExport?.(sn, q.get("start"), q.get("end"))) ?? { status: 404, error: "unsupported" };
++        return json(res, r.status, r.body ?? { error: r.error });
++      }
++      if (req.method === "DELETE" && !sub) {
++        const r = ctx.cancelExport?.(id) ?? { status: 404, error: "unsupported" };
++        return json(res, r.status, r.body ?? { error: r.error });
++      }
++      if (req.method === "GET" && sub === "file") {
++        const r = ctx.exportFile?.(id) ?? { status: 404, error: "unsupported" };
++        if (!r.file) return json(res, r.status, { error: r.error });
++        return serveFileRange(req, res, r.file, {
++          "content-type": "video/mp4",
++          "cache-control": "private, max-age=600",
++          "x-clip-start": String(r.start),
++          "x-clip-end": String(r.end),
++          "access-control-expose-headers": "X-Clip-Start, X-Clip-End",
++        });
++      }
++      if (req.method === "GET" && !sub) {
++        const r = ctx.exportStatus?.(id) ?? { status: 404, error: "unsupported" };
++        return json(res, r.status, r.body ?? { error: r.error });
++      }
++      return json(res, 405, { error: "method not allowed" });
++    }
+     if (kind === "recording-status" && sn) {
+       const r = (await ctx.recordingStatus?.(sn)) ?? { status: 404, error: "unsupported" };
+       return json(res, r.status, r.status === 200 ? r.body : { error: r.error });
+diff --git a/src/playback-export.mjs b/src/playback-export.mjs
+new file mode 100644
+index 0000000..8802b2f
+--- /dev/null
++++ b/src/playback-export.mjs
+@@ -0,0 +1,409 @@
++// /export: one mp4 of a chosen range of a standalone indoor camera's continuous recording (see continuous.mjs), made
++// by a job rather than one long request.
++//
++//   POST   /export/<sn>?start=<s>&end=<s>   → 202 status. Unix seconds; at most maxS long, ending in the past.
++//   GET    /export/<id>                     → status
++//   GET    /export/<id>/file                → the mp4 (with range requests), once the state is "done"
++//   DELETE /export/<id>                     → cancels it (its file goes too)
++//
++// Status: { id, sn, start, end, state, progress, done_ms, waiting_for, first_ms, last_ms, gaps, size, error, at }
++//   state: waiting (the camera plays something else, or a download runs) | running | muxing | done | failed |
++//          cancelled. progress 0..1. first_ms/last_ms: the first and last frame's Unix ms. gaps: [{from_ms, to_ms}]
++//          where the recording (or a join) skipped more than a second.
++//
++// How: the range is played in pieces of at most pieceS seconds of footage, each its own playRecording inside the DB
++// lock and under the hardMs deadline, so neither the lock (shared with every station) nor the camera is held long.
++// Frames go to disk a GOP at a time. A piece ends at a keyframe, and the next piece asks the camera for that second
++// (begin_time is whole seconds) and skips what comes before that keyframe, so the pieces join without a re-encode
++// and without losing a frame. The first piece keeps the GOP the start falls in, so the file starts at most one GOP
++// before `start`; it ends with the last frame before `end`. Gaps in the recording are left out (the video jumps).
++//
++// The camera's playback slot (continuous.mjs): an export never takes it from anyone; a clip or a stream may take it
++// from an export. The piece in progress is then dropped back to its last whole GOP, and the export goes on once the
++// camera has been free for resumeMs. One export per camera at a time.
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import crypto from "node:crypto";
++import { execFile } from "node:child_process";
++import { createFrameDecoder, playRecording } from "./continuous.mjs";
++import { muxArgs } from "./clip.mjs";
++
++const sleep = (ms, signal) =>
++  new Promise((resolve) => {
++    const timer = setTimeout(done, ms);
++    function done() {
++      clearTimeout(timer);
++      signal?.removeEventListener?.("abort", done);
++      resolve();
++    }
++    signal?.addEventListener?.("abort", done, { once: true });
++  });
++const SN_RE = /^[A-Z0-9]{8,24}$/;
++const ID_RE = /^[a-f0-9]{16}$/;
++const GAP_MS = 1_000; // a jump between frames longer than this is reported as a gap
++const ACTIVE = new Set(["waiting", "running", "muxing"]);
++
++/** Run ffmpeg with `args`; rejects with its last error line. */
++function runFfmpeg(args) {
++  return new Promise((resolve, reject) =>
++    execFile("ffmpeg", args, { timeout: 10 * 60_000 }, (e, _out, err) =>
++      e
++        ? reject(
++            new Error(
++              `ffmpeg: ${String(err || e.message)
++                .trim()
++                .slice(-200)}`,
++            ),
++          )
++        : resolve(),
++    ),
++  );
++}
++
++/**
++ * A playRecording sink for one piece of an export. Writes whole GOPs through `writeGop(gop)`
++ * (`{ video: [Buffer], audio: [Buffer], keyMs, lastMs, frames, fps }`) and keeps the job's place in `job`:
++ *   job.cursorMs  the keyframe the next piece starts at (on the first piece: the range's start)
++ *   job.started   whether any footage was kept yet
++ *   job.complete  set once a frame at or after job.endMs came (or the recording ended)
++ * The piece is `done` at the first keyframe at or after `pieceEndMs`, or when the job is complete.
++ */
++export function createExportSink({ sn, p2pDid, job, pieceEndMs, writeGop }) {
++  let gop = null; // the GOP being collected
++  if (!job.frames) job.started = false; // nothing written yet (an earlier piece was cut short): start over
++  let skipping = job.frames > 0; // a later piece: skip to the keyframe at job.cursorMs
++  const sink = { done: false };
++  const startMs = job.startMs;
++  const newGop = (f) => ({ video: [f.body], audio: [], keyMs: f.ts, lastMs: f.ts, frames: 1, fps: f.fps });
++  const flush = () => {
++    if (gop) writeGop(gop);
++    gop = null;
++  };
++  const finish = () => {
++    flush();
++    job.complete = true;
++    sink.done = true;
++  };
++  const dec = createFrameDecoder({
++    sn,
++    p2pDid,
++    onAudio: ({ body }) => {
++      if (gop && !sink.done) gop.audio.push(body);
++    },
++    onVideo: (f) => {
++      if (sink.done) return;
++      if (f.ts >= job.endMs) return finish(); // the last frame before `end` was the one before this
++      if (job.started && gop && f.ts - gop.lastMs > GAP_MS) job.gaps.push({ from_ms: gop.lastMs, to_ms: f.ts });
++      if (f.keyframe) {
++        if (skipping) {
++          if (f.ts < job.cursorMs) return; // before where the last piece ended: had already
++          skipping = false;
++          if (f.ts - job.cursorMs > GAP_MS) job.gaps.push({ from_ms: job.cursorMs, to_ms: f.ts });
++          gop = newGop(f);
++          return;
++        }
++        if (!job.started) {
++          // First piece: keep the last keyframe at or before the start (the GOP the start falls in).
++          if (f.ts <= startMs || !gop) {
++            if (f.ts > startMs && f.ts - startMs > GAP_MS) job.gaps.push({ from_ms: startMs, to_ms: f.ts });
++            gop = newGop(f);
++            if (f.ts > startMs) job.started = true;
++            return;
++          }
++          job.started = true; // a keyframe after the start, with the start's GOP collected: write that
++        }
++        flush();
++        job.cursorMs = f.ts;
++        if (f.ts >= pieceEndMs) {
++          sink.done = true; // the next piece starts at this keyframe
++          return;
++        }
++        gop = newGop(f);
++        return;
++      }
++      if (!gop) return; // a P-frame without its keyframe
++      if (!job.started && f.ts >= startMs) job.started = true;
++      gop.video.push(f.body);
++      gop.lastMs = f.ts;
++      gop.frames++;
++    },
++  });
++  sink.setCode = (c) => dec.setCode(c);
++  sink.push = (f) => {
++    if (!sink.done) dec.push(f);
++  };
++  /** The recording ended before `end` (the camera went quiet): keep the GOP in hand and finish. */
++  sink.endOfRecording = () => {
++    if (job.started) finish();
++  };
++  return sink;
++}
++
++export function createExports(ctx) {
++  const t = {
++    maxS: 30 * 60, // the longest range
++    pieceS: 90, // footage per piece: about 30 s on the camera at 3x, well inside hardMs
++    resumeMs: 3_000, // how long the camera must be free before an export takes it again
++    pollMs: 2_000,
++    keepMs: 60 * 60_000, // a finished export's file is kept this long
++    jobMs: 2 * 60 * 60_000, // an export that isn't done after this fails
++    edgeS: 20, // `end` must be at least this far in the past
++    ...ctx.exportTimings,
++  };
++  const root = ctx.exportDir ?? path.join(os.tmpdir(), "eufy-export");
++  const ffmpeg = ctx.runFfmpeg ?? runFfmpeg;
++  const lock = (fn) => (ctx.withDbLock ? ctx.withDbLock(fn) : fn());
++  const log = (line) => ctx.eventLog?.(line);
++  const jobs = new Map(); // id -> job
++
++  void fs.promises.rm(root, { recursive: true, force: true }).catch(() => {}); // an earlier run's files are stale
++
++  const statusOf = (j) => ({
++    id: j.id,
++    sn: j.sn,
++    start: j.start,
++    end: j.end,
++    state: j.state,
++    progress:
++      j.state === "done" ? 1 : Math.max(0, Math.min(1, (j.doneMs - j.startMs) / Math.max(1, j.endMs - j.startMs))),
++    done_ms: j.doneMs,
++    waiting_for: j.state === "waiting" ? j.waitingFor : null,
++    first_ms: j.firstMs ?? null,
++    last_ms: j.lastMs ?? null,
++    gaps: j.gaps,
++    size: j.size ?? null,
++    error: j.error ?? null,
++    at: Math.floor(j.at / 1000),
++  });
++
++  function prune() {
++    for (const [id, j] of jobs) {
++      if (ACTIVE.has(j.state) || Date.now() - j.at < t.keepMs) continue;
++      jobs.delete(id);
++      void fs.promises.rm(j.dir, { recursive: true, force: true }).catch(() => {});
++    }
++  }
++
++  async function startExport(sn, startRaw, endRaw) {
++    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
++    const start = Number(startRaw);
++    const end = Number(endRaw);
++    if (!Number.isInteger(start) || !Number.isInteger(end) || start <= 0 || end <= start)
++      return { status: 400, error: "start and end must be Unix seconds, start before end" };
++    if (end - start > t.maxS) return { status: 400, error: `at most ${Math.round(t.maxS / 60)} minutes` };
++    if (end > Date.now() / 1000 - t.edgeS) return { status: 400, error: "that range isn't recorded yet" };
++    if (!ctx.continuousCamera || !ctx.playbackSlots) return { status: 404, error: "unsupported" };
++    const cam = await ctx.continuousCamera(sn);
++    if (!cam.dev) return cam;
++    prune();
++    for (const j of jobs.values())
++      if (j.sn === sn && ACTIVE.has(j.state))
++        return { status: 409, error: "an export is already running on this camera" };
++    const id = crypto.randomBytes(8).toString("hex");
++    const dir = path.join(root, id);
++    const job = {
++      id,
++      sn,
++      cam,
++      start,
++      end,
++      startMs: start * 1000,
++      endMs: end * 1000,
++      cursorMs: start * 1000,
++      doneMs: start * 1000,
++      started: false,
++      complete: false,
++      gaps: [],
++      frames: 0,
++      fps: 0,
++      state: "waiting",
++      waitingFor: null,
++      at: Date.now(),
++      dir,
++      files: {
++        video: path.join(dir, "video.h264"),
++        audio: path.join(dir, "audio.aac"),
++        mp4: path.join(dir, `${id}.mp4`),
++      },
++      hasAudio: false,
++      cancel: new AbortController(),
++    };
++    jobs.set(id, job);
++    await fs.promises.mkdir(dir, { recursive: true });
++    log(`/export ${sn} ${id}: ${start}–${end} (${end - start} s)`);
++    void run(job);
++    return { status: 202, body: statusOf(job) };
++  }
++
++  /** Append a GOP to the job's raw streams (in order: writes are chained). */
++  function writer(job) {
++    let chain = Promise.resolve();
++    const write = (gop) => {
++      job.firstMs ??= gop.keyMs;
++      job.lastMs = gop.lastMs;
++      job.doneMs = gop.lastMs;
++      job.frames += gop.frames;
++      job.fps ||= gop.fps;
++      if (gop.audio.length) job.hasAudio = true;
++      const video = Buffer.concat(gop.video);
++      const audio = Buffer.concat(gop.audio);
++      chain = chain.then(async () => {
++        await fs.promises.appendFile(job.files.video, video);
++        if (audio.length) await fs.promises.appendFile(job.files.audio, audio);
++      });
++    };
++    write.settled = () => chain;
++    return write;
++  }
++
++  async function run(job) {
++    const write = writer(job);
++    const slots = ctx.playbackSlots;
++    const stationSn = job.cam.stationSn;
++    const until = job.at + t.jobMs;
++    let fruitless = 0;
++    try {
++      while (!job.complete) {
++        if (job.cancel.signal.aborted) throw Object.assign(new Error("cancelled"), { cancelled: true });
++        if (Date.now() > until) throw new Error("it took too long");
++        // Wait for the camera: a clip or stream on it, or an event download, goes first.
++        const holder = slots.holder(stationSn);
++        if (holder || ctx.downloadRunning?.(stationSn)) {
++          job.state = "waiting";
++          job.waitingFor = holder?.kind ?? "download";
++          if (holder) {
++            const stopWaiting = new AbortController(); // (so the fallback timer doesn't outlive the wait)
++            await Promise.race([
++              slots.idle(stationSn),
++              sleep(t.jobMs, AbortSignal.any([job.cancel.signal, stopWaiting.signal])),
++            ]);
++            stopWaiting.abort();
++          } else await sleep(t.pollMs, job.cancel.signal);
++          await sleep(t.resumeMs, job.cancel.signal);
++          continue;
++        }
++        const slot = await slots.claim(stationSn, { kind: "export", key: job.id, preempt: false });
++        if (slot.busy || slot.superseded) continue;
++        job.state = "running";
++        job.waitingFor = null;
++        const session = ctx.continuousSession(job.cam);
++        if (!session) {
++          slot.release();
++          job.state = "waiting";
++          job.waitingFor = "connection";
++          await sleep(t.pollMs * 5, job.cancel.signal);
++          continue;
++        }
++        const before = job.cursorMs;
++        const beforeFrames = job.frames;
++        const sink = createExportSink({
++          sn: job.sn,
++          p2pDid: job.cam.p2pDid,
++          job,
++          pieceEndMs: job.cursorMs + t.pieceS * 1000,
++          writeGop: write,
++        });
++        let rec;
++        try {
++          rec = await lock(async () => {
++            if (slot.signal.aborted || job.cancel.signal.aborted) return { status: 409, cancelled: true };
++            const timings = ctx.continuousTimings ?? {};
++            return playRecording(session, {
++              sn: job.sn,
++              accountId: job.cam.accountId,
++              p2pDid: job.cam.p2pDid,
++              begin: Math.floor(job.cursorMs / 1000),
++              seconds: t.pieceS,
++              speed: 1,
++              channel: job.cam.channel,
++              idleMs: timings.idleMs,
++              fallbackMs: timings.fallbackMs,
++              settleQuietMs: timings.settleQuietMs,
++              settleMaxMs: timings.settleMaxMs,
++              deadline: Date.now() + (timings.hardMs ?? 45_000),
++              signal: AbortSignal.any([slot.signal, job.cancel.signal]),
++              sink,
++              log: (line) => log(`/export ${job.sn} ${job.id}: ${line}`),
++            });
++          });
++        } finally {
++          slot.release();
++        }
++        await write.settled();
++        if (rec?.cancelled) {
++          if (job.cancel.signal.aborted) continue; // the user's cancel: handled at the top
++          log(`/export ${job.sn} ${job.id}: paused for a playback at ${new Date(job.cursorMs).toISOString()}`);
++          continue; // a clip or stream took the camera: resume at the cursor once it's free
++        }
++        if (rec?.ended === "stream went quiet" || rec?.status === 504) {
++          if (job.started) sink.endOfRecording?.(); // the recording stops before `end`: what we have is all
++          if (!job.started && rec?.status === 504) throw new Error("nothing was recorded in that range");
++        }
++        if (job.cursorMs === before && job.frames === beforeFrames && !job.complete) {
++          if (++fruitless >= 3) throw new Error(rec?.error ?? "the camera sent nothing for this part of the range");
++        } else fruitless = 0;
++      }
++      await write.settled();
++      if (!job.frames) throw new Error("nothing was recorded in that range");
++      job.state = "muxing";
++      const args = muxArgs(
++        {
++          audio: job.hasAudio ? [1] : null,
++          fps: job.fps > 0 && job.fps <= 60 ? job.fps : 15,
++          frames: job.frames,
++          missingFrames: 0, // gaps are left out, not stretched over
++          durationMs: job.lastMs - job.firstMs,
++        },
++        job.files.video,
++        job.files.audio,
++        job.files.mp4,
++      );
++      await ffmpeg(args);
++      await fs.promises.rm(job.files.video, { force: true });
++      await fs.promises.rm(job.files.audio, { force: true });
++      job.size = (await fs.promises.stat(job.files.mp4)).size;
++      job.state = "done";
++      job.at = Date.now();
++      log(
++        `/export ${job.sn} ${job.id}: done, ${job.frames} frames ${job.firstMs}–${job.lastMs}` +
++          ` (asked ${job.startMs}–${job.endMs}), ${job.gaps.length} gaps, ${job.size} bytes`,
++      );
++    } catch (e) {
++      await write.settled().catch(() => {});
++      await fs.promises.rm(job.dir, { recursive: true, force: true }).catch(() => {});
++      job.state = e?.cancelled ? "cancelled" : "failed";
++      job.error = e?.cancelled ? null : String(e?.message ?? e);
++      job.at = Date.now();
++      log(`/export ${job.sn} ${job.id}: ${job.state}${job.error ? ` (${job.error})` : ""}`);
++    }
++  }
++
++  function exportStatus(id) {
++    if (!ID_RE.test(String(id))) return { status: 400, error: "bad export id" };
++    const j = jobs.get(id);
++    return j ? { status: 200, body: statusOf(j) } : { status: 404, error: "no such export" };
++  }
++
++  function exportFile(id) {
++    const r = exportStatus(id);
++    if (r.status !== 200) return r;
++    const j = jobs.get(id);
++    if (j.state !== "done") return { status: 409, error: `the export is ${j.state}` };
++    return { file: j.files.mp4, start: j.firstMs, end: j.lastMs };
++  }
++
++  function cancelExport(id) {
++    const r = exportStatus(id);
++    if (r.status !== 200) return r;
++    const j = jobs.get(id);
++    if (ACTIVE.has(j.state)) j.cancel.abort();
++    else if (j.state === "done") {
++      j.state = "cancelled";
++      void fs.promises.rm(j.dir, { recursive: true, force: true }).catch(() => {});
++    }
++    return { status: 200, body: statusOf(j) };
++  }
++
++  return { startExport, exportStatus, exportFile, cancelExport };
++}
+diff --git a/test/playback-export.test.mjs b/test/playback-export.test.mjs
+new file mode 100644
+index 0000000..08cff4a
+--- /dev/null
++++ b/test/playback-export.test.mjs
+@@ -0,0 +1,366 @@
++// playback-export.mjs: a range of the continuous recording as one mp4, made by a job in pieces.
++//
++// - The pieces join on keyframes: every frame of the range is in the file once, in order (no gaps, no repeats),
++//   starting with the GOP the start falls in and ending with the last frame before the end.
++// - The job holds the camera's playback slot only per piece; a clip or stream takes it over and the export goes on
++//   afterwards from its last whole GOP; an export never takes the camera from anyone.
++// - Status, file, cancel, and the checks on the range (length, not in the future, one export per camera).
++// The fake camera keeps a "card": keyframes every second at fixed times, 15 fps. All serials, ids and codes are made up.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import http from "node:http";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { EventEmitter } from "node:events";
++import { createCipheriv } from "node:crypto";
++import { getImageKey } from "@mega-yfue/eufy-sdk";
++
++import { loadConfig } from "../src/config.mjs";
++import { createState } from "../src/state.mjs";
++import { createContinuous } from "../src/continuous.mjs";
++import { createExports } from "../src/playback-export.mjs";
++
++process.env.BRIDGE_STREAM_CONSUMER_LOG_MS = "0";
++const { createHttpHandler } = await import("../src/http-routes.mjs");
++
++const SN = "T8W11XXXXXXXXXXX";
++const DID = "TESTDID-000000-ABCDE";
++const CODE = "0187654321";
++const DOORBELL = "T8210XXXXXXXXXXX";
++const CHIME = "T8020XXXXXXXXXXX";
++const DAY = 1_765_000_000; // Unix s
++const PHASE = 300; // keyframes at DAY*1000 + n*1000 + PHASE
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++
++const keyOf = Buffer.from(getImageKey(SN, DID, CODE), "utf-8").subarray(0, 16);
++// A frame's body names its time in ASCII (no zero bytes, so the raw stream splits on start codes).
++function keyBody(ts) {
++  const body = Buffer.alloc(200, 0x22);
++  body.writeUInt32BE(1, 0);
++  body[4] = 0x65;
++  body.write(`K${ts}`, 140, "latin1");
++  const c = createCipheriv("aes-128-ecb", keyOf, null);
++  c.setAutoPadding(false);
++  Buffer.concat([c.update(body.subarray(0, 128)), c.final()]).copy(body, 0);
++  return body;
++}
++const pBody = (ts) => Buffer.concat([Buffer.from([0, 0, 0, 1, 0x41]), Buffer.from(`P${ts}`, "latin1")]);
++function videoFrame(ts, keyframe) {
++  const body = keyframe ? keyBody(ts) : pBody(ts);
++  const h = Buffer.alloc(22);
++  h.writeUInt32LE(body.length, 0);
++  h[4] = keyframe ? 1 : 0;
++  h.writeUInt16LE(15, 8);
++  h.writeBigUInt64LE(BigInt(ts), 14);
++  return { commandId: 1300, channel: 101, signCode: keyframe ? 1 : 0, raw: Buffer.concat([h, body]) };
++}
++const audioFrame = () => ({
++  commandId: 1301,
++  channel: 101,
++  signCode: 0,
++  raw: Buffer.concat([Buffer.alloc(16), Buffer.from([0xff, 0xf1, 7])]),
++});
++const codeFrame = () => {
++  const data = Buffer.alloc(48, 0xcc);
++  data.write(CODE + "\0", 0, "latin1");
++  return { commandId: 6001, channel: 0, data, raw: data };
++};
++// Frame n of the card: GOP n/15, 66.7 ms apart.
++const tsOf = (n) => DAY * 1000 + PHASE + Math.floor(n / 15) * 1000 + Math.round(((n % 15) * 1000) / 15);
++
++/**
++ * A camera whose card holds `spans` ([[fromS, toS]] relative to DAY, whole seconds). On a play it sends the key code,
++ * then the card from the keyframe at or before begin_time (or the next span's first) at `perTick` frames a tick, until
++ * the stop.
++ */
++function camera({ spans = [[0, 3600]], perTick = 45 } = {}) {
++  const frames = (fromN) => {
++    const out = [];
++    for (const [a, b] of spans) {
++      for (let n = a * 15; n < b * 15; n++) if (n >= fromN) out.push(n);
++    }
++    return out;
++  };
++  const s = Object.assign(new EventEmitter(), {
++    isConnected: true,
++    sent: [],
++    plays: [],
++    sendStringPayloadCommand(cmd, json) {
++      const r = JSON.parse(json);
++      s.sent.push(r);
++      if (r.commandType !== 6001) return;
++      if (r.data.cmd === 3) {
++        s.playing = null;
++        return;
++      }
++      const beginMs = r.data.begin_time * 1000;
++      const keyN = Math.max(0, Math.floor((beginMs - DAY * 1000 - PHASE) / 1000) * 15);
++      const list = frames(keyN);
++      s.plays.push(r.data.begin_time);
++      const me = (s.playing = {});
++      setImmediate(() => s.emit("data", codeFrame()));
++      let i = 0;
++      const tick = () => {
++        if (s.playing !== me || i >= list.length) return;
++        for (let k = 0; k < perTick && i < list.length; k++, i++) {
++          const n = list[i];
++          s.emit("data", videoFrame(tsOf(n), n % 15 === 0));
++          if (n % 3 === 0) s.emit("data", audioFrame());
++        }
++        setTimeout(tick, 1);
++      };
++      setTimeout(tick, 2);
++    },
++  });
++  return s;
++}
++
++const indoor = {
++  sn: SN,
++  model: "T8W11C",
++  deviceClass: "camera",
++  stationSn: SN,
++  channel: 0,
++  p2pDid: DID,
++  raw: { device_channel: 0, member: { admin_user_id: "made-up-admin" } },
++};
++const doorbell = [
++  { sn: DOORBELL, model: "T8210", deviceClass: "camera", stationSn: CHIME, channel: 0, raw: { device_channel: 0 } },
++  { sn: CHIME, model: "T8020", deviceClass: "homebase", stationSn: CHIME, p2pDid: "CHIMEDID", raw: {} },
++];
++
++async function setup(session, exportTimings = {}) {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "export-"));
++  const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw" });
++  const state = createState();
++  state.flags.ready = true;
++  const t = { dir, ffmpeg: [], logs: [] };
++  const eufy = Object.assign(new EventEmitter(), {
++    getDevices: async () => [indoor, ...doorbell],
++    getP2pSessions: () => new Map([[SN, session]]),
++  });
++  const ctx = {
++    ...config,
++    state,
++    eufy,
++    eventImageDir: dir,
++    playbackDir: path.join(dir, "playback"),
++    exportDir: path.join(dir, "export"),
++    eventLog: (l) => t.logs.push(l),
++    broadcast: () => {},
++    continuousTimings: { idleMs: 300, fallbackMs: 150, replyMs: 200, hardMs: 5000, settleQuietMs: 20 },
++    exportTimings: { pieceS: 20, resumeMs: 30, pollMs: 20, ...exportTimings },
++    withDbLock: async (fn) => fn(),
++    muxClip: async (clip, out) => fs.promises.writeFile(out, Buffer.from("clip")),
++    // ffmpeg: keep the raw video it was given (to check every frame) and write a stand-in mp4.
++    runFfmpeg: async (args) => {
++      const video = args[args.indexOf("-i") + 1];
++      t.ffmpeg.push({ args, video: fs.readFileSync(video) });
++      await fs.promises.writeFile(args.at(-1), Buffer.from("0123456789"));
++    },
++  };
++  Object.assign(ctx, createContinuous(ctx));
++  Object.assign(ctx, createExports(ctx));
++  t.ctx = ctx;
++  const server = http.createServer((req, res) => void createHttpHandler(ctx)(req, res));
++  await new Promise((r) => server.listen(0, "127.0.0.1", r));
++  t.port = server.address().port;
++  t.close = () => {
++    server.closeAllConnections();
++    fs.rmSync(dir, { recursive: true, force: true });
++    return new Promise((r) => server.close(r));
++  };
++  return t;
++}
++function request(t, method, p, headers = {}) {
++  return new Promise((resolve, reject) => {
++    const req = http.request({ host: "127.0.0.1", port: t.port, path: p, method, headers }, (res) => {
++      const chunks = [];
++      res.on("data", (c) => chunks.push(c));
++      res.on("end", () => {
++        const body = Buffer.concat(chunks);
++        let json;
++        try {
++          json = JSON.parse(body.toString());
++        } catch {
++          /* not JSON */
++        }
++        resolve({ status: res.statusCode, headers: res.headers, body, json });
++      });
++    });
++    req.on("error", reject);
++    req.end();
++  });
++}
++async function until(t, id, states, ms = 8000) {
++  const end = Date.now() + ms;
++  for (;;) {
++    const r = await request(t, "GET", `/export/${id}`);
++    if (states.includes(r.json?.state) || Date.now() > end) return r.json;
++    await sleep(10);
++  }
++}
++/** The frames in a raw H.264 stream, as [kind, ts] from the time each body names. */
++function framesIn(buf) {
++  const s = buf.toString("latin1");
++  return [...s.matchAll(/([KP])(\d{13})/g)].map((m) => [m[1], Number(m[2])]);
++}
++
++test("a range exports in pieces that join on keyframes: every frame once, from the start's GOP to the last before the end", async () => {
++  const cam = camera();
++  const t = await setup(cam);
++  try {
++    const start = DAY + 100; // 100.0 s: inside the GOP that starts at 99.3 s
++    const end = DAY + 160;
++    const r = await request(t, "POST", `/export/${SN}?start=${start}&end=${end}`);
++    assert.equal(r.status, 202, r.body.toString());
++    assert.match(r.json.id, /^[a-f0-9]{16}$/);
++    assert.equal(r.json.state, "waiting");
++    const done = await until(t, r.json.id, ["done", "failed"]);
++    assert.equal(done.state, "done", JSON.stringify(done));
++    assert.equal(done.progress, 1);
++    assert.ok(cam.plays.length >= 3, `played in pieces: ${cam.plays}`);
++    const frames = framesIn(t.ffmpeg[0].video);
++    const want = [];
++    for (let n = 99 * 15; tsOf(n) < end * 1000; n++) want.push([n % 15 === 0 ? "K" : "P", tsOf(n)]);
++    assert.equal(frames.length, want.length, "no frame missing or repeated");
++    assert.deepEqual(frames, want);
++    assert.equal(done.first_ms, tsOf(99 * 15), "starts at the keyframe at or before the start");
++    assert.ok(done.first_ms <= start * 1000 && start * 1000 - done.first_ms < 1000);
++    assert.equal(done.last_ms, want.at(-1)[1], "ends with the last frame before the end");
++    assert.ok(end * 1000 - done.last_ms <= 67);
++    assert.deepEqual(done.gaps, []);
++    // Every piece but the first asked for the second its keyframe falls in.
++    for (const b of cam.plays.slice(1)) assert.equal((b * 1000 - DAY * 1000 - PHASE) % 1000, 1000 - PHASE);
++    const args = t.ffmpeg[0].args;
++    assert.deepEqual(args.slice(args.indexOf("-r"), args.indexOf("-r") + 2), ["-r", "15"]);
++    assert.ok(args.includes("aac"), "with the sound");
++    assert.ok(args.includes("copy"), "no re-encode");
++
++    const file = await request(t, "GET", `/export/${r.json.id}/file`);
++    assert.equal(file.status, 200);
++    assert.equal(file.headers["content-type"], "video/mp4");
++    assert.equal(file.headers["x-clip-start"], String(done.first_ms));
++    assert.equal(file.body.toString(), "0123456789");
++    const part = await request(t, "GET", `/export/${r.json.id}/file`, { range: "bytes=2-4" });
++    assert.equal(part.status, 206);
++    assert.equal(part.body.toString(), "234");
++    assert.equal(cam.sent.filter((x) => x.data.cmd === 0).length, cam.sent.filter((x) => x.data.cmd === 3).length);
++  } finally {
++    await t.close();
++  }
++});
++
++test("a clip takes the camera from an export, which waits and then goes on from its last whole GOP", async () => {
++  const cam = camera({ perTick: 4 }); // slow enough to be caught mid-piece
++  const t = await setup(cam);
++  try {
++    const start = DAY + 200;
++    const end = DAY + 240;
++    const r = await request(t, "POST", `/export/${SN}?start=${start}&end=${end}`);
++    await until(t, r.json.id, ["running"]);
++    await sleep(80);
++    const clip = await t.ctx.playbackSlots.claim(SN, { kind: "clip", key: "x", preempt: true });
++    assert.ok(clip.signal, "the clip got the camera");
++    const paused = await until(t, r.json.id, ["waiting"]);
++    assert.equal(paused.waiting_for, "clip");
++    const playsBefore = cam.plays.length;
++    await sleep(100);
++    assert.equal(cam.plays.length, playsBefore, "nothing played while the clip holds the camera");
++    clip.release();
++    const done = await until(t, r.json.id, ["done", "failed"], 20_000);
++    assert.equal(done.state, "done", JSON.stringify(done));
++    const frames = framesIn(t.ffmpeg[0].video);
++    const want = [];
++    for (let n = 199 * 15; tsOf(n) < end * 1000; n++) want.push(tsOf(n));
++    assert.deepEqual(
++      frames.map((f) => f[1]),
++      want,
++      "every frame once, across the pause",
++    );
++    assert.ok(t.logs.some((l) => /paused for a playback/.test(l)));
++  } finally {
++    await t.close();
++  }
++});
++
++test("an export never takes the camera: it waits for a clip that holds it", async () => {
++  const cam = camera();
++  const t = await setup(cam);
++  try {
++    const clip = await t.ctx.playbackSlots.claim(SN, { kind: "stream", key: "s" });
++    const r = await request(t, "POST", `/export/${SN}?start=${DAY + 10}&end=${DAY + 20}`);
++    await sleep(100);
++    const waiting = (await request(t, "GET", `/export/${r.json.id}`)).json;
++    assert.equal(waiting.state, "waiting");
++    assert.equal(waiting.waiting_for, "stream");
++    assert.equal(clip.signal.aborted, false);
++    assert.equal(cam.plays.length, 0);
++    clip.release();
++    assert.equal((await until(t, r.json.id, ["done", "failed"])).state, "done");
++  } finally {
++    await t.close();
++  }
++});
++
++test("cancel stops the camera, drops the file; a gap in the recording is reported; nothing recorded fails", async () => {
++  const cam = camera({
++    spans: [
++      [0, 50],
++      [80, 200],
++    ],
++    perTick: 3,
++  });
++  const t = await setup(cam);
++  try {
++    const r = await request(t, "POST", `/export/${SN}?start=${DAY + 100}&end=${DAY + 190}`);
++    await until(t, r.json.id, ["running"]);
++    await sleep(50);
++    const c = await request(t, "DELETE", `/export/${r.json.id}`);
++    assert.equal(c.status, 200);
++    const gone = await until(t, r.json.id, ["cancelled"]);
++    assert.equal(gone.state, "cancelled");
++    assert.equal(cam.playing, null, "the stop was sent");
++    assert.equal((await request(t, "GET", `/export/${r.json.id}/file`)).status, 409);
++    assert.equal(fs.existsSync(path.join(t.dir, "export", r.json.id)), false);
++
++    const g = await request(t, "POST", `/export/${SN}?start=${DAY + 45}&end=${DAY + 85}`);
++    const withGap = await until(t, g.json.id, ["done", "failed"], 20_000);
++    assert.equal(withGap.state, "done", JSON.stringify(withGap));
++    assert.equal(withGap.gaps.length, 1);
++    assert.equal(withGap.gaps[0].to_ms, tsOf(80 * 15));
++    assert.ok(withGap.gaps[0].from_ms >= tsOf(49 * 15));
++
++    const n = await request(t, "POST", `/export/${SN}?start=${DAY + 55}&end=${DAY + 75}`); // all in the gap
++    const none = await until(t, n.json.id, ["done", "failed"]);
++    assert.equal(none.state, "failed");
++    assert.match(none.error, /nothing was recorded/);
++  } finally {
++    await t.close();
++  }
++});
++
++test("the range is checked: length, not in the future, one export per camera, only the indoor camera", async () => {
++  const cam = camera({ perTick: 1 });
++  const t = await setup(cam, { maxS: 600 });
++  try {
++    const now = Math.floor(Date.now() / 1000);
++    assert.equal((await request(t, "POST", `/export/${SN}?start=${DAY}&end=${DAY + 601}`)).status, 400);
++    assert.equal((await request(t, "POST", `/export/${SN}?start=${DAY + 10}&end=${DAY + 10}`)).status, 400);
++    assert.equal((await request(t, "POST", `/export/${SN}?start=${now - 60}&end=${now}`)).status, 400);
++    assert.equal((await request(t, "POST", `/export/${SN}?start=x&end=${DAY}`)).status, 400);
++    assert.equal((await request(t, "POST", `/export/${DOORBELL}?start=${DAY}&end=${DAY + 60}`)).status, 404);
++    const first = await request(t, "POST", `/export/${SN}?start=${DAY}&end=${DAY + 60}`);
++    assert.equal(first.status, 202);
++    const second = await request(t, "POST", `/export/${SN}?start=${DAY + 100}&end=${DAY + 160}`);
++    assert.equal(second.status, 409);
++    assert.equal((await request(t, "GET", `/export/0123456789abcdef`)).status, 404);
++    assert.equal((await request(t, "GET", `/export/nothex`)).status, 400);
++    assert.equal((await request(t, "PUT", `/export/${first.json.id}`)).status, 405);
++    await request(t, "DELETE", `/export/${first.json.id}`);
++    await until(t, first.json.id, ["cancelled"]);
++  } finally {
++    await t.close();
++  }
++});

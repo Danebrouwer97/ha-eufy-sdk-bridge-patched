@@ -2,6 +2,10 @@
 
 What changed and when. Newest first; the details are in `git log`.
 
+- **2026-12-11** 0.9.0-audio.5: five patches for the indoor camera's playback. A per-camera playback slot where a
+  newer playback takes the camera (stop, wait for the camera to settle, start), so a jump no longer waits for the
+  clip fetched ahead; range downloads as a job (`/export`); and the recording as a growing HLS playlist (`/hls`)
+  for playback that starts from the first frames.
 - **2026-12-11** 0.9.0-audio.4: a fifth patch makes pan and tilt work on the indoor camera (T8W11) again. It turns
   but never answers eufy-sdk's answered write, so each tap failed after 30 s and queued the next; its directions now
   go out unanswered.

@@ -1,0 +1,932 @@
+From eccd0a353b3163c98eab6df7df07ed06b90d05e0 Mon Sep 17 00:00:00 2001
+From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:17:39 +0100
+Subject: [PATCH 7/9] A newer clip takes the camera: /playback preempts the
+ playback running on it
+
+/playback for a different clip no longer answers 409 while another playback holds
+the camera. It preempts the holder through the playback slot: the holder's signal
+fires, it sends the stop and waits until the camera has settled, and then the new
+clip starts. A clip preempts another clip, a stream and an export. The same clip
+asked again still shares the running one, unless that one is being cancelled (a
+stream took the camera from it). Of a burst of jumps only the last one plays. The
+cancelled request answers 409 {"error": "replaced by a newer playback",
+"cancelled": true}, so a client can tell it from a busy camera and not retry it.
+
+Why in the request, not a separate cancel route: the request is the newest
+information, and the bridge sees it first. A cancel route would need the same
+preemption anyway, because the new clip arrives while the old one is still
+settling. It would also add a round trip and one more race, and every client
+would have to call it. The panel only fetches the next minute after the clip
+playing now has been served whole, so its prefetch never cancels the clip being
+watched. Two phones on one camera can cancel each other's fetch. They can't
+livelock: a cancelled clip is never retried here, and each new request comes from
+someone's jump or playback moving on.
+
+The settle is measured, not guessed. After the stop, 6001 key-code frames count
+as trailing frames too. The log line says how many trailing frames and key-code
+frames came, when the last one came, the longest gap, whether the camera went
+quiet or settleMaxMs cut the wait short, and both timings. PLAYBACK_SETTLE_QUIET_MS
+and PLAYBACK_SETTLE_MAX_MS set the timings (defaults 300 and 2000 ms). The next
+playback can't take in the old one's tail. The 1700 answers aren't read. The
+decoder tries every key code it was sent, so a late code from another week can't
+spoil it. After a settle cut short, the next playback on that session drops the
+media that comes before its own key code. Each /playback logs how long it waited
+for the slot and for the DB lock, and its total time.
+
+The DB lock is one queue for every station, so a jump could wait behind the reads
+that queued during the playback it replaced. A cancelled playback now hands what
+is left of its lock turn to the clip that preempted it, if that is enough for the
+clip. The turn keeps its end, so the lock is never held longer than one playback
+(hardMs). The slot's idle() no longer resolves while the slot passes from a
+preempted holder to its successor. Before, an event download waiting for the
+camera could start in that moment, alongside the new clip.
+---
+ src/config.mjs              |  17 +++
+ src/continuous.mjs          | 203 +++++++++++++++++++++------
+ src/http-routes.mjs         |   4 +-
+ test/config.test.mjs        |  12 ++
+ test/continuous.test.mjs    | 265 +++++++++++++++++++++++++++++++++---
+ test/playback-slot.test.mjs |  86 ++++++++++++
+ 6 files changed, 526 insertions(+), 61 deletions(-)
+
+diff --git a/src/config.mjs b/src/config.mjs
+index 8f50720..a940d65 100644
+--- a/src/config.mjs
++++ b/src/config.mjs
+@@ -265,5 +265,22 @@ export function loadConfig(env = process.env) {
+     PUSH_STALL_MS,
+     SUSPEND_RELEASE_MS,
+     STREAM_FAIL_BACKOFF_MAX_MS,
++    continuousTimings: continuousTimings(env),
+   };
+ }
++
++/**
++ * The continuous-recording playback timings set in the environment (continuous.mjs has the defaults): after a
++ * playback's stop, PLAYBACK_SETTLE_QUIET_MS (default 300) of no trailing frames counts as settled, and
++ * PLAYBACK_SETTLE_MAX_MS (default 2000) is the longest wait for that before the camera passes to the next playback.
++ * Tune them from the "/playback …: stopped" lines in the event log: quiet above the longest gap, max above the
++ * last trailing frame's delay plus quiet.
++ */
++function continuousTimings(env) {
++  const out = {};
++  const quiet = positiveInt(env.PLAYBACK_SETTLE_QUIET_MS);
++  const max = positiveInt(env.PLAYBACK_SETTLE_MAX_MS);
++  if (quiet !== undefined) out.settleQuietMs = quiet;
++  if (max !== undefined) out.settleMaxMs = max;
++  return out;
++}
+diff --git a/src/continuous.mjs b/src/continuous.mjs
+index 092ea18..ba2d83b 100644
+--- a/src/continuous.mjs
++++ b/src/continuous.mjs
+@@ -206,9 +206,9 @@ export async function queryTimeline(session, { sn, begin, end, channel = 0, time
+ 
+ /**
+  * Decodes a playback's frames as they arrive and hands each usable one to `onVideo` / `onAudio`. Frames wait until
+- * the key code is known; each keyframe is then decrypted and checked, and a keyframe that doesn't decrypt to a start
+- * code is dropped with the P-frames (and audio) after it, until the next good keyframe. Nothing is handed on before
+- * the first good keyframe.
++ * the key code is known; each keyframe is then decrypted and checked (under the latest code, else under any earlier
++ * one this playback was sent), and a keyframe that doesn't decrypt to a start code is dropped with the P-frames (and
++ * audio) after it, until the next good keyframe. Nothing is handed on before the first good keyframe.
+  *
+  *   onVideo({ body, ts, keyframe, fps })   body: Annex-B H.264, ts: the frame's Unix ms (64-bit header field)
+  *   onAudio({ body })                      body: ADTS AAC
+@@ -218,6 +218,7 @@ export async function queryTimeline(session, { sn, begin, end, channel = 0, time
+  */
+ export function createFrameDecoder({ sn, p2pDid, onVideo = () => {}, onAudio = () => {} }) {
+   let code;
++  const codes = new Set(); // every key code this playback was sent
+   const keys = new Map();
+   const pending = [];
+   let seenKeyframe = false;
+@@ -226,6 +227,11 @@ export function createFrameDecoder({ sn, p2pDid, onVideo = () => {}, onAudio = (
+     if (!keys.has(c)) keys.set(c, Buffer.from(getImageKey(sn, p2pDid, c), "utf-8").subarray(0, 16));
+     return keys.get(c);
+   };
++  const unseal = (body, c) => {
++    const d = createDecipheriv("aes-128-ecb", keyFor(c), null);
++    d.setAutoPadding(false);
++    return Buffer.concat([d.update(body.subarray(0, 128)), d.final()]);
++  };
+   function take(f) {
+     if (!f.video) {
+       if (seenKeyframe && f.raw.length > 16) onAudio({ body: f.raw.subarray(16) });
+@@ -238,9 +244,15 @@ export function createFrameDecoder({ sn, p2pDid, onVideo = () => {}, onAudio = (
+     const keyframe = (f.raw[4] & 1) === 1;
+     if (keyframe) {
+       if (f.signCode > 0 && body.length >= 128 && code) {
+-        const d = createDecipheriv("aes-128-ecb", keyFor(code), null);
+-        d.setAutoPadding(false);
+-        Buffer.concat([d.update(body.subarray(0, 128)), d.final()]).copy(body, 0);
++        // The latest code first, then any other this playback was sent: a late key-code frame of a stopped
++        // playback (another week's code) must not spoil this one.
++        for (const c of new Set([code, ...codes])) {
++          const head = unseal(body, c);
++          if (head.readUInt32BE(0) !== 1) continue;
++          head.copy(body, 0);
++          code = c;
++          break;
++        }
+       }
+       if (body.length < 5 || body.readUInt32BE(0) !== 1) {
+         seenKeyframe = false; // wrong or no key: skip to the next good keyframe
+@@ -257,6 +269,7 @@ export function createFrameDecoder({ sn, p2pDid, onVideo = () => {}, onAudio = (
+   };
+   dec.setCode = (c) => {
+     code = c;
++    codes.add(c);
+     dec.flush();
+   };
+   dec.push = (f) => {
+@@ -325,6 +338,14 @@ export function createClipAssembler({ sn, p2pDid, wantMs }) {
+   return clip;
+ }
+ 
++/** What a cancelled playback answers (a newer one took the camera). */
++const CANCELLED = Object.freeze({ status: 409, error: "replaced by a newer playback", cancelled: true });
++/** The playback-slot holders a clip takes the camera from. */
++const CLIP_PREEMPTS = new Set(["clip", "stream", "export"]);
++
++/** Sessions whose last playback was still sending when settleMaxMs ran out (see playRecording). */
++const unsettled = new WeakSet();
++
+ /**
+  * Play the continuous recording from `begin` (Unix s) into `sink` until the sink is `done`, and answer the sink's
+  * `result()` plus `{ ended, settle }`, or `{ status, error, settle }`. The default sink collects `seconds` of footage,
+@@ -337,8 +358,14 @@ export function createClipAssembler({ sn, p2pDid, wantMs }) {
+  *
+  * Settling: after the stop the camera still sends the frames in flight. playRecording waits until none has come for
+  * `settleQuietMs` (at most `settleMaxMs` after the stop) before it answers, so the next playback on the camera
+- * doesn't receive this one's tail. `settle` reports what came: `{ frames, lastMs, waitedMs }` (trailing media frames,
+- * when the last one came and how long it waited, both in ms after the stop).
++ * doesn't receive this one's tail. `settle` reports what came: `{ frames, codes, lastMs, maxGapMs, waitedMs, quiet }`
++ * (trailing media frames, trailing 6001 key-code frames, when the last of either came, the longest wait for the next
++ * one counted from the stop, how long it waited, all in ms after the stop; quiet false when settleMaxMs cut the wait
++ * short). The log line says the same, for tuning the two timings from the live log.
++ *
++ * A late answer of a stopped playback can't spoil the next one: its 6001 key-code frames count as trailing frames
++ * (and the decoder tries every code it was sent), the 1700 answers aren't read here, and when a playback's settle was
++ * cut short the next one on that session drops the media that comes before its own key code.
+  */
+ export async function playRecording(
+   session,
+@@ -367,10 +394,22 @@ export async function playRecording(
+   let codeSeen = false;
+   let lastMedia = Date.now();
+   let stoppedAt = 0;
+-  const settle = { frames: 0, lastMs: 0, waitedMs: 0 };
++  const settle = { frames: 0, codes: 0, lastMs: 0, maxGapMs: 0, waitedMs: 0, quiet: true };
++  const trailing = () => {
++    const ms = Date.now() - stoppedAt;
++    settle.maxGapMs = Math.max(settle.maxGapMs, ms - settle.lastMs);
++    settle.lastMs = ms;
++  };
++  // The previous playback on this session didn't settle: what comes before this one's key code may be its tail.
++  let dropUntilCode = false;
++  let dropped = 0;
+   const onData = (f) => {
+     if (f.commandId === PLAYBACK && (f.channel === channel || f.channel === 0)) {
+-      if (stoppedAt) return;
++      if (stoppedAt) {
++        settle.codes++;
++        trailing();
++        return;
++      }
+       const text = Buffer.from(f.data ?? f.raw ?? [])
+         .toString("latin1")
+         .split("\0")[0];
+@@ -383,9 +422,13 @@ export async function playRecording(
+     if ((f.commandId === CMD_VIDEO || f.commandId === CMD_AUDIO) && media.has(f.channel) && f.raw) {
+       if (stoppedAt) {
+         settle.frames++;
+-        settle.lastMs = Date.now() - stoppedAt;
++        trailing();
+         return; // the tail of a stopped playback: not part of it
+       }
++      if (dropUntilCode && !codeSeen) {
++        dropped++;
++        return;
++      }
+       anyMedia = true;
+       lastMedia = Date.now();
+       clip.push({ video: f.commandId === CMD_VIDEO, signCode: f.signCode, raw: Buffer.from(f.raw) });
+@@ -421,11 +464,12 @@ export async function playRecording(
+   checkContinuousRequest(stop);
+   const startedVia = new Set();
+   let ended = "done";
+-  if (signal?.aborted) return { status: 409, error: "replaced by a newer playback", cancelled: true, settle };
++  if (signal?.aborted) return { ...CANCELLED, settle };
+   const onAbort = () => {
+     ended = "cancelled";
+   };
+   signal?.addEventListener?.("abort", onAbort);
++  dropUntilCode = unsettled.delete(session);
+   session.on("data", onData);
+   try {
+     startedVia.add(false);
+@@ -469,17 +513,25 @@ export async function playRecording(
+     // the last trailing frame), at most settleMaxMs.
+     for (;;) {
+       const now = Date.now();
+-      if (now - stoppedAt >= settleMaxMs || now - (stoppedAt + settle.lastMs) >= settleQuietMs) break;
++      if (now - (stoppedAt + settle.lastMs) >= settleQuietMs) break;
++      if (now - stoppedAt >= settleMaxMs) {
++        settle.quiet = false;
++        break;
++      }
+       await sleep(10);
+     }
+     settle.waitedMs = Date.now() - stoppedAt;
++    if (!settle.quiet) unsettled.add(session);
+     session.off?.("data", onData);
+     signal?.removeEventListener?.("abort", onAbort);
+     log(
+-      `stopped (${ended}): ${settle.frames} trailing frames, the last ${settle.lastMs} ms after the stop; waited ${settle.waitedMs} ms`,
++      `stopped (${ended}): ${settle.frames} trailing frames and ${settle.codes} key-code frames, the last ${settle.lastMs} ms` +
++        ` after the stop, the longest gap ${settle.maxGapMs} ms; ${settle.quiet ? "quiet" : "NOT quiet"} after` +
++        ` ${settle.waitedMs} ms (settleQuietMs ${settleQuietMs}, settleMaxMs ${settleMaxMs})` +
++        (dropped ? `; dropped ${dropped} frames of the previous playback's tail` : ""),
+     );
+   }
+-  if (ended === "cancelled") return { status: 409, error: "replaced by a newer playback", cancelled: true, settle };
++  if (ended === "cancelled") return { ...CANCELLED, settle };
+   const out = clip.result?.();
+   if (out) return { ...out, ended, settle };
+   if (!anyMedia) return { status: 504, error: "the camera sent no recording for that time", settle };
+@@ -499,11 +551,13 @@ export async function playRecording(
+  *     claims waiting at once only the newest goes on; the older ones answer `superseded`.
+  *     signal: fires when a later claim preempts this one. release(): idempotent.
+  *   holder(sn) → { kind, key, since } | undefined
+- *   idle(sn) → a promise that resolves once nobody holds the camera's slot.
++ *   idle(sn) → a promise that resolves once nobody holds the camera's slot, nor waits to take it over (the slot
++ *     passes from a preempted holder to the claim that preempted it without being idle in between).
+  */
+ export function createPlaybackSlots({ log = () => {} } = {}) {
+   const slots = new Map(); // sn -> { kind, key, since, controller, released: Promise, resolve }
+   const generation = new Map(); // sn -> how many claims have been made (a waiting claim gives up when it isn't the newest)
++  const waiting = new Map(); // sn -> how many preempting claims wait for the holder's release
+   function take(sn, kind, key) {
+     let resolve;
+     const released = new Promise((r) => (resolve = r));
+@@ -533,7 +587,12 @@ export function createPlaybackSlots({ log = () => {} } = {}) {
+         log(`playback slot ${sn}: ${kind} ${key} preempts ${held.kind} ${held.key}`);
+         held.controller.abort();
+       }
+-      await held.released;
++      waiting.set(sn, (waiting.get(sn) ?? 0) + 1);
++      try {
++        await held.released;
++      } finally {
++        waiting.set(sn, waiting.get(sn) - 1);
++      }
+       if (generation.get(sn) !== gen) return { superseded: true };
+     }
+   }
+@@ -542,7 +601,11 @@ export function createPlaybackSlots({ log = () => {} } = {}) {
+     return s ? { kind: s.kind, key: s.key, since: s.since } : undefined;
+   }
+   async function idle(sn) {
+-    for (let s = slots.get(sn); s; s = slots.get(sn)) await s.released;
++    for (let s = slots.get(sn); s; s = slots.get(sn)) {
++      await s.released;
++      // A claim waiting on this release takes the slot in the same tick: let it, then look again.
++      if (waiting.get(sn)) await new Promise((r) => setImmediate(r));
++    }
+   }
+   return { claim, holder, idle };
+ }
+@@ -612,8 +675,9 @@ export function createContinuous(ctx) {
+   const lock = (fn) => (ctx.withDbLock ? ctx.withDbLock(fn) : fn());
+   const log = (line) => ctx.eventLog?.(line);
+   const timelines = new Map(); // `${sn}:${from}:${to}` -> { at, spans }
+-  const playing = new Map(); // sn -> { key, stationSn, promise }: the clip being built (a second ask for it shares it)
++  const playing = new Map(); // sn -> { key, stationSn, slot, promise }: the clip asked for last (an ask for it shares it)
+   const slots = ctx.playbackSlots ?? createPlaybackSlots({ log }); // the camera's one playback (clip, stream, export)
++  const turns = new Map(); // stationSn -> a cancelled playback's DB-lock turn, offered for a moment (playInTurn)
+   const clips = new Map(); // `${sn}-${start}-${seconds}-${speed}` -> { file, start, end, at }
+   const reported = new Map(); // `${stationSn}:${channel}` -> { params, at }
+   const sdInfo = new Map(); // stationSn -> { freeMb, at }
+@@ -715,9 +779,58 @@ export function createContinuous(ctx) {
+     }
+   }
+ 
++  /**
++   * Run a camera playback inside the DB lock, and release its slot there once it has answered (the stop sent and the
++   * camera settled). `fn(deadline)` plays and answers. It runs in the lock turn a preempted playback hands over when
++   * that turn has `needMs` left (keeping the turn's end, so the lock is never held longer than one playback, hardMs),
++   * else at the back of the queue with `deadline`. A playback that answers cancelled offers what is left of its turn
++   * to the claim that preempted it: a jump doesn't wait behind the other stations' reads that queued meanwhile.
++   * Answers `fn`'s answer plus `turn: { handedOver, waitedMs }` (how long it waited for the lock).
++   */
++  function playInTurn(stationSn, slot, { deadline, needMs }, fn) {
++    const asked = Date.now();
++    return new Promise((resolve, reject) => {
++      const run = async (turn) => {
++        let rec;
++        try {
++          rec = await fn(Math.min(deadline, turn.ends));
++        } catch (e) {
++          slot.release();
++          reject(e);
++          return;
++        }
++        slot.release();
++        resolve({ ...rec, turn: { handedOver: turn.handedOver, waitedMs: turn.at - asked } });
++        if (rec?.cancelled) await offerTurn(stationSn, turn);
++      };
++      const offer = turns.get(stationSn);
++      if (offer && offer.ends - Date.now() >= needMs) {
++        turns.delete(stationSn);
++        offer.take(run);
++      } else {
++        lock(() => run({ ends: Date.now() + t.hardMs, at: Date.now(), handedOver: false })).catch(reject);
++      }
++    });
++  }
++  /** Offer the rest of a cancelled playback's lock turn for a moment: the claim that preempted it takes it at once. */
++  async function offerTurn(stationSn, turn) {
++    let taken;
++    const offer = { ends: turn.ends, take: (run) => (taken = run) };
++    turns.set(stationSn, offer);
++    // The preempting claim gets the slot in the microtasks after the release, and takes the offer synchronously.
++    await new Promise((r) => setImmediate(r));
++    if (turns.get(stationSn) === offer) turns.delete(stationSn);
++    if (taken) await taken({ ends: turn.ends, at: Date.now(), handedOver: true });
++  }
++
+   /**
+    * A clip of the continuous recording as an mp4: `{ file, start, end }` (Unix ms of its first and last frame), built
+-   * once and kept for 10 minutes, or `{ status, error }`.
++   * once and kept for 10 minutes, or `{ status, error }` (`cancelled: true` when a newer playback replaced it).
++   *
++   * Policy: a clip preempts whatever plays on the camera (another clip, a stream, an export): what was asked last
++   * plays, and a jump never waits for the minute the panel fetches ahead. The same clip asked again shares the
++   * running one (unless that one is being cancelled). A cancelled clip answers 409 `{cancelled: true}` once the
++   * camera has settled; nothing retries it here.
+    */
+   async function continuousPlayback(sn, { start: startRaw, seconds: secondsRaw, speed: speedRaw } = {}) {
+     if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
+@@ -736,20 +849,24 @@ export function createContinuous(ctx) {
+     const cached = clips.get(key);
+     if (cached && Date.now() - cached.at < CLIP_TTL_MS && fs.existsSync(cached.file)) return cached;
+     const running = playing.get(sn);
+-    if (running?.key === key) return running.promise; // the same clip: share it
++    if (running?.key === key && !running.slot?.signal.aborted) return running.promise; // the same clip: share it
+     if (ctx.downloadRunning?.(cam.stationSn))
+       return { status: 409, error: "an event download is running on this camera" };
+     const session = sessionOf(cam);
+     if (!session) return { status: 503, error: "the camera is not connected" };
+-    // The camera's playback slot. Policy: a clip doesn't take it from anything (409 while it's held).
+-    const slot = await slots.claim(cam.stationSn, { kind: "clip", key, preempt: false });
+-    if (slot.busy) return { status: 409, error: `another playback is running on this camera (${slot.busy.kind})` };
+-    if (slot.superseded) return { status: 409, error: "replaced by a newer playback", cancelled: true };
+-    const deadline = Date.now() + t.hardMs;
+-    const promise = (async () => {
+-      const rec = await lock(async () => {
+-        if (slot.signal.aborted) return { status: 409, error: "replaced by a newer playback", cancelled: true };
+-        if (deadline - Date.now() < t.idleMs) return { status: 504, error: "the camera's other reads took too long" };
++    const entry = { key, stationSn: cam.stationSn, slot: undefined, promise: undefined };
++    const asked = Date.now();
++    entry.promise = (async () => {
++      const slot = await slots.claim(cam.stationSn, { kind: "clip", key, preempt: (h) => CLIP_PREEMPTS.has(h.kind) });
++      if (slot.busy) return { status: 409, error: `another playback is running on this camera (${slot.busy.kind})` };
++      if (slot.superseded) return { ...CANCELLED };
++      entry.slot = slot;
++      const claimedMs = Date.now() - asked;
++      const deadline = Date.now() + t.hardMs;
++      const needMs = Math.min(t.hardMs, t.idleMs + seconds * 500); // the camera sends at 2-3x real time or faster
++      const rec = await playInTurn(cam.stationSn, slot, { deadline, needMs }, async (until) => {
++        if (slot.signal.aborted) return { ...CANCELLED };
++        if (until - Date.now() < t.idleMs) return { status: 504, error: "the camera's other reads took too long" };
+         return playRecording(session, {
+           sn,
+           accountId: cam.accountId,
+@@ -762,34 +879,38 @@ export function createContinuous(ctx) {
+           fallbackMs: t.fallbackMs,
+           settleQuietMs: t.settleQuietMs,
+           settleMaxMs: t.settleMaxMs,
+-          deadline,
++          deadline: until,
+           signal: slot.signal,
+           log: (line) => log(`/playback ${sn}: ${line}`),
+         });
+       });
+-      slot.release(); // the stop was sent and the camera settled (or it never started)
++      // For the jump latency in the log: waiting for the camera (a preempted playback's stop and settle), for the
++      // DB lock (or a handed-over turn), and the playback itself.
++      const took = `slot ${claimedMs} ms, lock ${rec.turn.waitedMs} ms${rec.turn.handedOver ? " (handed over)" : ""}, total ${Date.now() - asked} ms`;
+       if (!rec.video) {
+-        log(`/playback ${sn} ${start} → ${rec.status} ${rec.error}`);
+-        return rec;
++        log(`/playback ${sn} ${start}+${seconds}s → ${rec.status} ${rec.error} (${took})`);
++        const { turn, ...out } = rec;
++        return out;
+       }
+       const dir = path.join(clipRoot, sn);
+       const file = path.join(dir, `${start}-${seconds}-${speed}.mp4`);
+       await fs.promises.mkdir(dir, { recursive: true });
+       await mux(rec, file);
+-      const entry = { file, start: rec.firstMs, end: rec.lastMs, at: Date.now() };
+-      clips.set(key, entry);
+-      return entry;
++      const made = { file, start: rec.firstMs, end: rec.lastMs, at: Date.now() };
++      clips.set(key, made);
++      log(`/playback ${sn} ${start}+${seconds}s → 200 (${took})`);
++      return made;
+     })()
+       .catch((e) => {
+         log(`/playback ${sn} ${start} → 502 ${e?.message ?? e}`);
+         return { status: 502, error: "the playback failed" };
+       })
+       .finally(() => {
+-        slot.release();
+-        if (playing.get(sn)?.promise === promise) playing.delete(sn);
++        entry.slot?.release();
++        if (playing.get(sn) === entry) playing.delete(sn);
+       });
+-    playing.set(sn, { key, stationSn: cam.stationSn, promise });
+-    return promise;
++    playing.set(sn, entry);
++    return entry.promise;
+   }
+ 
+   /** A promise that settles once no playback (clip, stream or export) holds the station's camera, or undefined. */
+diff --git a/src/http-routes.mjs b/src/http-routes.mjs
+index a20ca97..0637fe1 100644
+--- a/src/http-routes.mjs
++++ b/src/http-routes.mjs
+@@ -530,7 +530,9 @@ export function createHttpHandler(ctx) {
+         seconds: q.get("seconds"),
+         speed: q.get("speed"),
+       })) ?? { status: 404, error: "unsupported" };
+-      if (!r.file) return json(res, r.status ?? 404, { error: r.error ?? "no clip" });
++      // A clip a newer playback replaced: 409 with cancelled, so a client tells it from a busy camera.
++      if (!r.file)
++        return json(res, r.status ?? 404, { error: r.error ?? "no clip", ...(r.cancelled ? { cancelled: true } : {}) });
+       return serveFileRange(req, res, r.file, {
+         "content-type": "video/mp4",
+         "cache-control": "private, max-age=600",
+diff --git a/test/config.test.mjs b/test/config.test.mjs
+index a5a9956..041f3e8 100644
+--- a/test/config.test.mjs
++++ b/test/config.test.mjs
+@@ -99,3 +99,15 @@ test("STREAM_BATTERY_MAX_MS: a malformed value keeps the safety cap, 0 removes i
+   assert.equal(loadConfig({ ...base, STREAM_BATTERY_MAX_MS: "ten minutes" }).cfg.streamBatteryMaxMs, 600_000);
+   assert.equal(loadConfig({ ...base, STREAM_BATTERY_MAX_MS: "-1" }).cfg.streamBatteryMaxMs, 600_000);
+ });
++
++test("PLAYBACK_SETTLE_QUIET_MS / PLAYBACK_SETTLE_MAX_MS set the playback settle timings; unset keeps the defaults", () => {
++  assert.deepEqual(loadConfig(base).continuousTimings, {});
++  assert.deepEqual(
++    loadConfig({ ...base, PLAYBACK_SETTLE_QUIET_MS: "150", PLAYBACK_SETTLE_MAX_MS: "1500" }).continuousTimings,
++    { settleQuietMs: 150, settleMaxMs: 1500 },
++  );
++  assert.deepEqual(
++    loadConfig({ ...base, PLAYBACK_SETTLE_QUIET_MS: "0", PLAYBACK_SETTLE_MAX_MS: "x" }).continuousTimings,
++    {},
++  );
++});
+diff --git a/test/continuous.test.mjs b/test/continuous.test.mjs
+index a216462..ed4feb2 100644
+--- a/test/continuous.test.mjs
++++ b/test/continuous.test.mjs
+@@ -4,7 +4,10 @@
+ // - The 6000 reply's spans come back oldest first, clipped to the range, spans < 2 s apart merged; a past range is
+ //   cached, a range reaching now is not; more than 7 days is refused.
+ // - A playback is collected on frame timestamps (measured from the first kept frame), a keyframe that doesn't decrypt
+-//   is dropped with the P-frames after it, the stop is always sent, and a second playback on the camera is 409.
++//   is dropped with the P-frames after it, and the stop is always sent.
++// - A different clip preempts the running playback (its stop, the camera settles, then the new start); the cancelled
++//   one answers 409 {cancelled}; the same clip shares; a burst of jumps plays only the last; a stream or export holder
++//   is preempted too; a cancelled clip's DB-lock turn passes to the clip that replaced it.
+ // - The doorbell (a camera on a chime) is unsupported: 404 without a request.
+ // - /recording-status reads the 1103 params the camera pushed (numbers or base64 JSON), and the card's free MB.
+ // All serials, ids and codes here are made up.
+@@ -97,13 +100,13 @@ function cameraSession({ on1700 = () => {} } = {}) {
+     sendStringPayloadCommand(cmd, json, channel) {
+       assert.equal(cmd, 1700);
+       const request = JSON.parse(json);
+-      s.sent.push({ via: "level1", channel, request });
++      s.sent.push({ via: "level1", channel, request, at: Date.now() });
+       on1700(request, false);
+     },
+     sendRawLevel2(json, channel, outer) {
+       assert.equal(outer, 1700);
+       const request = JSON.parse(json);
+-      s.sent.push({ via: "level2", channel, request });
++      s.sent.push({ via: "level2", channel, request, at: Date.now() });
+       on1700(request, true);
+       return true;
+     },
+@@ -114,6 +117,58 @@ function cameraSession({ on1700 = () => {} } = {}) {
+   s.emitSoon = (frames) => setImmediate(() => frames.forEach((f) => s.emit("data", f)));
+   return s;
+ }
++/**
++ * A camera that plays from the asked time: the key code, then 15 fps footage (a frame every `everyMs`) until the stop;
++ * then `tail` more keyframes of the stopped playback, `tailMs` apart (sealed and timed so they'd show if kept).
++ */
++function playingCamera({ everyMs = 5, tail = 0, tailMs = 20 } = {}) {
++  const s = cameraSession({
++    on1700: (r) => {
++      if (r.commandType !== 6001) return;
++      clearInterval(s.timer);
++      clearInterval(s.tailTimer);
++      if (r.data.cmd === 0) {
++        const from = r.data.begin_time * 1000;
++        let i = 0;
++        setImmediate(() => s.emit("data", codeFrame(CODE)));
++        s.timer = setInterval(() => {
++          s.ts = from + Math.round((i * 1000) / 15);
++          s.emit("data", videoFrame(s.ts, i % 15 === 0 ? { keyframe: true, body: sealedKeyframe(CODE) } : {}));
++          i++;
++        }, everyMs);
++      } else if (tail) {
++        let n = 0;
++        s.tailTimer = setInterval(() => {
++          if (n++ >= tail) return clearInterval(s.tailTimer);
++          s.emit("data", videoFrame(s.ts + n * 1000, { keyframe: true, body: sealedKeyframe(CODE) }));
++        }, tailMs);
++      }
++    },
++  });
++  s.quit = () => {
++    clearInterval(s.timer);
++    clearInterval(s.tailTimer);
++  };
++  return s;
++}
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++const until = async (cond, ms = 2000) => {
++  for (const end = Date.now() + ms; !cond(); await new Promise((r) => setTimeout(r, 5)))
++    if (Date.now() > end) throw new Error("timed out waiting");
++};
++/** A DB lock like the warmup's: one global queue. */
++function dbLock() {
++  let chain = Promise.resolve();
++  return (fn) => {
++    const result = chain.then(fn, fn);
++    chain = result.then(
++      () => undefined,
++      () => undefined,
++    );
++    return result;
++  };
++}
++
+ /** A P2P frame as playRecording hands it to the clip assembler. */
+ const push = (clip, f) => clip.push({ video: f.commandId === 1300, signCode: f.signCode, raw: f.raw });
+ const starts = (s) => s.sent.filter((x) => x.request?.commandType === 6001 && x.request.data.cmd === 0);
+@@ -133,12 +188,12 @@ const doorbellDevices = [
+   { sn: CHIME, model: "T8020", deviceClass: "homebase", stationSn: CHIME, p2pDid: "CHIMEDID", raw: {} },
+ ];
+ 
+-async function setup(session, timings = {}) {
++async function setup(session, timings = {}, { lock } = {}) {
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "continuous-"));
+   const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw" });
+   const state = createState();
+   state.flags.ready = true;
+-  const t = { dir, muxed: [], locks: 0 };
++  const t = { dir, muxed: [], locks: 0, lines: [] };
+   const eufy = Object.assign(new EventEmitter(), {
+     getDevices: async () => [indoorDevice, ...doorbellDevices],
+     getP2pSessions: () =>
+@@ -154,12 +209,12 @@ async function setup(session, timings = {}) {
+     eufy,
+     eventImageDir: dir,
+     playbackDir: path.join(dir, "playback"),
+-    eventLog: () => {},
++    eventLog: (line) => t.lines.push(line),
+     broadcast: () => {},
+     continuousTimings: { idleMs: 400, fallbackMs: 150, replyMs: 200, hardMs: 5000, sdWaitMs: 300, ...timings },
+     withDbLock: async (fn) => {
+       t.locks++;
+-      return fn();
++      return lock ? lock(fn) : fn();
+     },
+     muxClip: async (clip, out) => {
+       t.muxed.push(clip);
+@@ -525,20 +580,19 @@ test("playRecording: frames but no key code → 504; a hard deadline still sends
+   }
+ });
+ 
+-test("/playback serves the clip as mp4 with its first/last frame times, cached; a second playback is 409", async () => {
+-  let release;
++test("/playback serves the clip as mp4 with its first/last frame times, cached; a different clip replaces a running one", async () => {
++  let started = false;
+   const s = cameraSession({
+     on1700: (r) => {
+       if (r.data.cmd !== 0) return;
+       if (r.data.begin_time === 1_765_000_100) {
+-        // A slow playback: the frames come only when the test says so.
+-        release = () => s.emitSoon([codeFrame(CODE), ...footage(T0 + 100_000, 6)]);
++        started = true; // a slow playback: no frames come
+         return;
+       }
+       s.emitSoon([codeFrame(CODE), ...footage(T0, 6)]);
+     },
+   });
+-  const t = await setup(s, { idleMs: 3000 });
++  const t = await setup(s, { idleMs: 3000, settleQuietMs: 50 });
+   try {
+     const r = await get(t, `/playback/${SN}?start=1765000000&seconds=5&speed=1`);
+     assert.equal(r.status, 200, r.body.toString());
+@@ -554,13 +608,21 @@ test("/playback serves the clip as mp4 with its first/last frame times, cached;
+     assert.ok(t.locks >= 1, "the playback ran inside the DB lock");
+ 
+     const first = get(t, `/playback/${SN}?start=1765000100&seconds=5`);
+-    for (let i = 0; i < 50 && !release; i++) await new Promise((res) => setTimeout(res, 20));
+-    const busy = await get(t, `/playback/${SN}?start=1765000200&seconds=5`);
+-    assert.equal(busy.status, 409);
+-    assert.match(body(busy).error, /another playback/);
+-    release();
+-    assert.equal((await first).status, 200);
+-    assert.equal(starts(s).length, 2, "the refused playback sent nothing");
++    await until(() => started);
++    const next = await get(t, `/playback/${SN}?start=1765000200&seconds=5`);
++    assert.equal(next.status, 200, "a different clip takes the camera");
++    const replaced = await first;
++    assert.equal(replaced.status, 409);
++    assert.deepEqual(body(replaced), { error: "replaced by a newer playback", cancelled: true });
++    assert.deepEqual(
++      s.sent.slice(-4).map((x) => [x.request.data.cmd, x.request.data.begin_time]),
++      [
++        [0, 1_765_000_100],
++        [3, 0],
++        [0, 1_765_000_200],
++        [3, 0],
++      ],
++    );
+ 
+     assert.equal((await get(t, `/playback/${SN}?start=1765000000&seconds=4`)).status, 400);
+     assert.equal((await get(t, `/playback/${SN}?start=1765000000&seconds=121`)).status, 400);
+@@ -571,6 +633,171 @@ test("/playback serves the clip as mp4 with its first/last frame times, cached;
+   }
+ });
+ 
++const allChecked = (s) => s.sent.forEach((x) => x.request && checkContinuousRequest(x.request));
++const playbacks = (s) =>
++  s.sent.filter((x) => x.request?.commandType === 6001).map((x) => [x.request.data.cmd, x.request.data.begin_time]);
++
++test("/playback: a different clip stops the running one, waits out its trailing frames, then starts", async () => {
++  const s = playingCamera({ tail: 3, tailMs: 20 });
++  const t = await setup(s, { settleQuietMs: 100, settleMaxMs: 1000 });
++  try {
++    const a = get(t, `/playback/${SN}?start=1765000100&seconds=60`);
++    await until(() => starts(s).length === 1);
++    await sleep(50);
++    const b = await get(t, `/playback/${SN}?start=1765000200&seconds=5`);
++    assert.equal(b.status, 200, b.body.toString());
++    assert.equal(b.headers["x-clip-start"], "1765000200000", "the new clip's own footage, none of the old one's tail");
++    assert.equal(t.muxed.at(-1).firstMs, 1_765_000_200_000);
++    const ra = await a;
++    assert.equal(ra.status, 409);
++    assert.deepEqual(body(ra), { error: "replaced by a newer playback", cancelled: true });
++    assert.deepEqual(playbacks(s), [
++      [0, 1_765_000_100],
++      [3, 0],
++      [0, 1_765_000_200],
++      [3, 0],
++    ]);
++    const [, stopA, startB] = s.sent;
++    assert.ok(startB.at - stopA.at >= 140, `the new start ${startB.at - stopA.at} ms after the stop: tail + quiet`);
++    assert.ok(t.lines.some((l) => /stopped \(cancelled\): 3 trailing frames .* quiet after/.test(l)));
++    assert.ok(t.lines.some((l) => /1765000200\+5s → 200 \(slot \d+ ms/.test(l)));
++    allChecked(s);
++  } finally {
++    s.quit();
++    await t.close();
++  }
++});
++
++test("/playback: the same clip asked twice shares one playback", async () => {
++  const s = playingCamera();
++  const t = await setup(s);
++  try {
++    const [x, y] = await Promise.all([1, 2].map(() => get(t, `/playback/${SN}?start=1765000300&seconds=5`)));
++    assert.deepEqual([x.status, y.status], [200, 200]);
++    assert.deepEqual(playbacks(s), [
++      [0, 1_765_000_300],
++      [3, 0],
++    ]);
++  } finally {
++    s.quit();
++    await t.close();
++  }
++});
++
++test("/playback: a burst of jumps ends with only the last one playing", async () => {
++  const s = playingCamera({ tail: 2, tailMs: 30 });
++  const t = await setup(s, { settleQuietMs: 150 });
++  try {
++    const a = get(t, `/playback/${SN}?start=1765000100&seconds=60`);
++    await until(() => starts(s).length === 1);
++    const jumps = [];
++    for (const start of [1_765_000_200, 1_765_000_300, 1_765_000_400]) {
++      jumps.push(get(t, `/playback/${SN}?start=${start}&seconds=5`));
++      await sleep(15);
++    }
++    const answers = await Promise.all([a, ...jumps]);
++    assert.deepEqual(
++      answers.map((r) => r.status),
++      [409, 409, 409, 200],
++    );
++    assert.ok(answers.slice(0, 3).every((r) => body(r).cancelled === true));
++    assert.deepEqual(playbacks(s), [
++      [0, 1_765_000_100],
++      [3, 0],
++      [0, 1_765_000_400],
++      [3, 0],
++    ]);
++    allChecked(s);
++  } finally {
++    s.quit();
++    await t.close();
++  }
++});
++
++test("/playback: a clip preempts a stream or an export holding the camera, once it has released", async () => {
++  const s = playingCamera();
++  const t = await setup(s);
++  try {
++    for (const [i, kind] of ["stream", "export"].entries()) {
++      const held = await t.ctx.playbackSlots.claim(SN, { kind, key: "x" });
++      let abortedAt = 0;
++      held.signal.addEventListener("abort", () => {
++        abortedAt = Date.now();
++        setTimeout(() => held.release(), 80); // its stop and settle
++      });
++      const before = starts(s).length;
++      const r = await get(t, `/playback/${SN}?start=${1_765_000_500 + i * 100}&seconds=5`);
++      assert.equal(r.status, 200, kind);
++      assert.ok(abortedAt, `the ${kind} was told to stop`);
++      assert.equal(starts(s).length, before + 1);
++      assert.ok(starts(s).at(-1).at >= abortedAt + 75, `the clip started after the ${kind} released`);
++    }
++    allChecked(s);
++  } finally {
++    s.quit();
++    await t.close();
++  }
++});
++
++test("/playback: asking again for a clip a stream just cancelled plays it again, rather than sharing the cancel", async () => {
++  const s = playingCamera({ everyMs: 10 });
++  const t = await setup(s, { settleQuietMs: 80 });
++  try {
++    const a = get(t, `/playback/${SN}?start=1765000100&seconds=10`);
++    await until(() => starts(s).length === 1);
++    const stream = t.ctx.playbackSlots.claim(SN, { kind: "stream", key: "live", preempt: true });
++    const again = get(t, `/playback/${SN}?start=1765000100&seconds=10`);
++    assert.equal((await a).status, 409);
++    assert.equal((await stream).superseded, true, "the newer ask took the camera");
++    assert.equal((await again).status, 200);
++    assert.deepEqual(playbacks(s), [
++      [0, 1_765_000_100],
++      [3, 0],
++      [0, 1_765_000_100],
++      [3, 0],
++    ]);
++  } finally {
++    s.quit();
++    await t.close();
++  }
++});
++
++test("/playback: the clip that replaces a cancelled one plays in its DB-lock turn, unless too little is left", async () => {
++  const s = playingCamera({ everyMs: 3 });
++  const t = await setup(s, { settleQuietMs: 50 }, { lock: dbLock() });
++  try {
++    // A jump while a minute plays: another station's read queued meanwhile waits until the jump's clip is done.
++    const a = get(t, `/playback/${SN}?start=1765000100&seconds=60`);
++    await until(() => starts(s).length === 1);
++    let readAt = 0;
++    const read = t.ctx.withDbLock(async () => (readAt = Date.now()));
++    await sleep(20);
++    const b = await get(t, `/playback/${SN}?start=1765000200&seconds=5`);
++    assert.equal(b.status, 200);
++    assert.equal((await a).status, 409);
++    await read;
++    assert.ok(readAt >= stops(s).at(-1).at, "the other read waited for the jump's clip, in the turn it took over");
++    assert.ok(t.lines.some((l) => /1765000200\+5s → 200 .*\(handed over\)/.test(l)));
++
++    // A clip that needs more than what's left of the turn (20 s: idleMs + 10 s > hardMs here) queues behind the read.
++    const c = get(t, `/playback/${SN}?start=1765000300&seconds=5`);
++    await until(() => starts(s).length === 3);
++    let read2At = 0;
++    const read2 = t.ctx.withDbLock(async () => (read2At = Date.now()));
++    await sleep(20);
++    const d = await get(t, `/playback/${SN}?start=1765000400&seconds=20`);
++    await read2;
++    assert.equal((await c).status, 409);
++    assert.ok(read2At > 0 && read2At <= starts(s).at(-1).at, "the read went first");
++    assert.equal(d.status, 200);
++    assert.ok(t.lines.some((l) => /1765000400\+20s → 200 \(slot \d+ ms, lock \d+ ms, total/.test(l)));
++    allChecked(s);
++  } finally {
++    s.quit();
++    await t.close();
++  }
++});
++
+ test("/playback answers 409 while an event download runs on the camera", async () => {
+   const s = cameraSession();
+   const t = await setup(s);
+diff --git a/test/playback-slot.test.mjs b/test/playback-slot.test.mjs
+index 3757dff..3bc332f 100644
+--- a/test/playback-slot.test.mjs
++++ b/test/playback-slot.test.mjs
+@@ -210,3 +210,89 @@ test("the playback slot: of a burst of preempting claims only the newest goes on
+   assert.equal(await idle, "idle");
+   assert.equal((await slots.claim("OTHERCAMERA0001", { kind: "clip" })).busy, undefined, "slots are per camera");
+ });
++
++test("the playback slot: idle() doesn't resolve while the slot passes from a preempted holder to its successor", async () => {
++  const slots = createPlaybackSlots();
++  const a = await slots.claim(SN, { kind: "clip", key: "a" });
++  let idleAt = 0;
++  const idle = slots.idle(SN).then(() => (idleAt = Date.now())); // e.g. an event download waiting for the camera
++  const bP = slots.claim(SN, { kind: "clip", key: "b", preempt: true });
++  await sleep(5);
++  a.release();
++  const b = await bP;
++  await sleep(20);
++  assert.equal(idleAt, 0, "the camera went from a to b, never idle");
++  assert.equal(slots.holder(SN).key, "b");
++  b.release();
++  await idle;
++  assert.ok(idleAt > 0);
++});
++
++test("the frame decoder: a late key code from another playback doesn't spoil the one in use", () => {
++  const got = [];
++  const dec = createFrameDecoder({ sn: SN, p2pDid: DID, onVideo: (v) => got.push(v.ts - T0) });
++  const push = (f) => dec.push({ video: f.commandId === 1300, signCode: f.signCode, raw: f.raw });
++  dec.setCode(CODE);
++  dec.setCode("0100000000"); // a stopped playback's code frame, arriving late
++  push(frame(0));
++  push(frame(1));
++  push(frame(15));
++  assert.deepEqual(got, [0, 67, 1000]);
++  assert.equal(dec.badKeyframes, 0);
++});
++
++test("playRecording: trailing 6001 frames count as the tail; a settle cut short makes the next playback drop what precedes its key code", async () => {
++  const STALE = T0 + 600_000;
++  const s = Object.assign(new EventEmitter(), {
++    isConnected: true,
++    sent: [],
++    plays: 0,
++    sendStringPayloadCommand(cmd, json) {
++      const r = JSON.parse(json);
++      s.sent.push(r.data.cmd);
++      clearInterval(s.timer);
++      if (r.data.cmd === 3) {
++        // the stop: a key-code frame trails, then frames keep coming for a while (longer than settleMaxMs)
++        setTimeout(() => s.emit("data", codeFrame("0100000000")), 5);
++        let n = 0;
++        s.timer = setInterval(() => (n++ < 30 ? s.emit("data", frame(9000 + n)) : clearInterval(s.timer)), 10);
++        return;
++      }
++      if (s.plays++ === 0) {
++        s.emit("data", codeFrame(CODE));
++        let i = 0;
++        s.timer = setInterval(() => s.emit("data", frame(i++)), 5);
++      } else {
++        // the second playback: the first one's tail still comes in before this one's key code
++        s.emit("data", videoFrame(STALE, { keyframe: true, body: sealedKeyframe(CODE) }));
++        s.emit("data", videoFrame(STALE + 66));
++        setTimeout(() => {
++          s.emit("data", codeFrame(CODE));
++          for (let i = 0; i < 40; i++) s.emit("data", frame(i));
++        }, 20);
++      }
++    },
++  });
++  const lines = [];
++  const ac = new AbortController();
++  setTimeout(() => ac.abort(), 60);
++  const first = await playRecording(s, {
++    ...opts,
++    signal: ac.signal,
++    settleQuietMs: 100,
++    settleMaxMs: 150,
++    log: (l) => lines.push(l),
++  });
++  assert.equal(first.cancelled, true);
++  assert.equal(first.settle.codes, 1, "the late key-code frame was counted");
++  assert.equal(first.settle.quiet, false);
++  assert.ok(first.settle.maxGapMs > 0 && first.settle.maxGapMs <= first.settle.lastMs);
++  assert.match(
++    lines.at(-1),
++    /stopped \(cancelled\): \d+ trailing frames and 1 key-code frames, the last \d+ ms after the stop, the longest gap \d+ ms; NOT quiet after \d+ ms \(settleQuietMs 100, settleMaxMs 150\)$/,
++  );
++  await sleep(350); // the first one's tail has stopped by now
++  const second = await playRecording(s, { ...opts, seconds: 2, settleQuietMs: 30, log: (l) => lines.push(l) });
++  assert.equal(second.firstMs, T0, "the stale keyframe before the key code was not kept");
++  assert.match(lines.at(-1), /; quiet after .*; dropped 2 frames of the previous playback's tail$/);
++});

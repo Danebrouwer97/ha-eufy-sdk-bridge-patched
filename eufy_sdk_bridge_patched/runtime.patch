@@ -1,27 +1,48 @@
 diff --git a/server.mjs b/server.mjs
-index be4b20c..389fcda 100644
+index be4b20c..9124742 100644
 --- a/server.mjs
 +++ b/server.mjs
-@@ -34,6 +34,8 @@ import { createBoot } from "./src/boot.mjs";
+@@ -7,6 +7,7 @@
+ //   HTTP  :PORT/clip/<sn>      the latest detection's recording, as an mp4 (HomeBase 2)
+ //   HTTP  :PORT/recordings/<sn>          a camera's recordings today (HomeBase 3)
+ //   HTTP  :PORT/recording/<sn>/<name>    one stored recording, as an mp4
++//   HTTP  :PORT/hls/<sn>/...             the continuous recording as a growing HLS playlist (indoor camera)
+ //   HTTP  :PORT/healthz        liveness + auth state + which cameras are streaming
+ //
+ // This file is just the WIRING. Each concern lives in src/: config, the SDK client, the shared runtime
+@@ -34,6 +35,10 @@ import { createBoot } from "./src/boot.mjs";
  import { createSolix } from "./src/solix.mjs";
  import { createClips } from "./src/clip.mjs";
  import { createRecordings } from "./src/recordings.mjs";
 +import { createStationEvents } from "./src/station-events.mjs";
 +import { createContinuous } from "./src/continuous.mjs";
++import { createExports } from "./src/playback-export.mjs";
++import { createPlaybackStreams } from "./src/playback-stream.mjs";
  import { createRecordingArchive } from "./src/recording-archive.mjs";
  import { createHttpHandler } from "./src/http-routes.mjs";
  import { createWsServer } from "./src/ws-server.mjs";
-@@ -84,6 +86,8 @@ Object.assign(
+@@ -84,6 +89,10 @@ Object.assign(
    createSolix(ctx),
    createClips(ctx),
    createRecordings(ctx),
 +  createStationEvents(ctx),
 +  createContinuous(ctx),
++  createExports(ctx),
++  createPlaybackStreams(ctx),
    createRecordingArchive(ctx),
  );
  
+@@ -148,6 +157,8 @@ async function shutdown() {
+   clearTimeout(timers.recordingsMidnight);
+   timers.recordings = timers.recordingsMidnight = null; // a sweep still finishing plans no further read
+   flags.go2rtcProc?.kill();
++  await ctx.stopPlaybackStreams?.(); // each camera playback gets its stop
++  await ctx.playbackSlots?.stopAll?.(); // and the clips and export pieces still playing
+   await closeStreamClients();
+   await ctx.stopSolix?.();
+   await eufy.disconnect?.();
 diff --git a/src/config.mjs b/src/config.mjs
-index 0db2166..8f50720 100644
+index 0db2166..a940d65 100644
 --- a/src/config.mjs
 +++ b/src/config.mjs
 @@ -96,6 +96,9 @@ export function loadConfig(env = process.env) {
@@ -34,12 +55,35 @@ index 0db2166..8f50720 100644
      // Cloud poll interval (ms). Unset → the SDK default (600000 = 10 min). Changeable live via the
      // config.set WS command. 0 disables polling.
      pollMs: env.EUFY_POLL_MS ? Number(env.EUFY_POLL_MS) : undefined,
+@@ -262,5 +265,22 @@ export function loadConfig(env = process.env) {
+     PUSH_STALL_MS,
+     SUSPEND_RELEASE_MS,
+     STREAM_FAIL_BACKOFF_MAX_MS,
++    continuousTimings: continuousTimings(env),
+   };
+ }
++
++/**
++ * The continuous-recording playback timings set in the environment (continuous.mjs has the defaults): after a
++ * playback's stop, PLAYBACK_SETTLE_QUIET_MS (default 300) of no trailing frames counts as settled, and
++ * PLAYBACK_SETTLE_MAX_MS (default 2000) is the longest wait for that before the camera passes to the next playback.
++ * Tune them from the "/playback …: stopped" lines in the event log: quiet above the longest gap, max above the
++ * last trailing frame's delay plus quiet.
++ */
++function continuousTimings(env) {
++  const out = {};
++  const quiet = positiveInt(env.PLAYBACK_SETTLE_QUIET_MS);
++  const max = positiveInt(env.PLAYBACK_SETTLE_MAX_MS);
++  if (quiet !== undefined) out.settleQuietMs = quiet;
++  if (max !== undefined) out.settleMaxMs = max;
++  return out;
++}
 diff --git a/src/continuous.mjs b/src/continuous.mjs
 new file mode 100644
-index 0000000..9c36a1b
+index 0000000..de5c565
 --- /dev/null
 +++ b/src/continuous.mjs
-@@ -0,0 +1,702 @@
+@@ -0,0 +1,995 @@
 +// /timeline/<sn>, /playback/<sn> and /recording-status/<sn>: the continuous (24/7) SD-card recording of a standalone
 +// indoor camera (Indoor Cam C220, T8W11), over the camera's own P2P session. The camera is its own station.
 +//
@@ -247,77 +291,120 @@ index 0000000..9c36a1b
 +}
 +
 +/**
-+ * Collects a playback's frames into a clip as they arrive. Frames wait until the key code is known; each keyframe is
-+ * then decrypted and checked, and a keyframe that doesn't decrypt to a start code is dropped with the P-frames
-+ * after it. The clip starts at the first good keyframe and is `done` at the first video frame `wantMs` or more after
-+ * it (frame timestamps, not wall-clock time); frames from then on are dropped.
++ * Decodes a playback's frames as they arrive and hands each usable one to `onVideo` / `onAudio`. Frames wait until
++ * the key code is known; each keyframe is then decrypted and checked (under the latest code, else under any earlier
++ * one this playback was sent), and a keyframe that doesn't decrypt to a start code is dropped with the P-frames (and
++ * audio) after it, until the next good keyframe. Nothing is handed on before the first good keyframe.
++ *
++ *   onVideo({ body, ts, keyframe, fps })   body: Annex-B H.264, ts: the frame's Unix ms (64-bit header field)
++ *   onAudio({ body })                      body: ADTS AAC
++ *
++ * Answers `{ setCode(code), push(frame), flush(), badKeyframes }`; `push` takes `{ video, signCode, raw }` as
++ * playRecording collects them. A sink (see playRecording) is usually built on this.
 + */
-+export function createClipAssembler({ sn, p2pDid, wantMs }) {
++export function createFrameDecoder({ sn, p2pDid, onVideo = () => {}, onAudio = () => {} }) {
 +  let code;
++  const codes = new Set(); // every key code this playback was sent
 +  const keys = new Map();
 +  const pending = [];
-+  const video = [];
-+  const audio = [];
 +  let seenKeyframe = false;
-+  let firstMs;
-+  let lastMs;
-+  let fps = 0;
-+  let frames = 0;
-+  const clip = { done: false, badKeyframes: 0 };
++  const dec = { badKeyframes: 0 };
 +  const keyFor = (c) => {
 +    if (!keys.has(c)) keys.set(c, Buffer.from(getImageKey(sn, p2pDid, c), "utf-8").subarray(0, 16));
 +    return keys.get(c);
 +  };
++  const unseal = (body, c) => {
++    const d = createDecipheriv("aes-128-ecb", keyFor(c), null);
++    d.setAutoPadding(false);
++    return Buffer.concat([d.update(body.subarray(0, 128)), d.final()]);
++  };
 +  function take(f) {
-+    if (clip.done) return;
 +    if (!f.video) {
-+      if (seenKeyframe && f.raw.length > 16) audio.push(f.raw.subarray(16));
++      if (seenKeyframe && f.raw.length > 16) onAudio({ body: f.raw.subarray(16) });
 +      return;
 +    }
 +    if (f.raw.length < 22) return;
 +    const len = f.raw.readUInt32LE(0);
 +    const ts = Number(f.raw.readBigUInt64LE(14));
 +    const body = Buffer.from(f.raw.subarray(22, 22 + len));
-+    if ((f.raw[4] & 1) === 1) {
++    const keyframe = (f.raw[4] & 1) === 1;
++    if (keyframe) {
 +      if (f.signCode > 0 && body.length >= 128 && code) {
-+        const d = createDecipheriv("aes-128-ecb", keyFor(code), null);
-+        d.setAutoPadding(false);
-+        Buffer.concat([d.update(body.subarray(0, 128)), d.final()]).copy(body, 0);
++        // The latest code first, then any other this playback was sent: a late key-code frame of a stopped
++        // playback (another week's code) must not spoil this one.
++        for (const c of new Set([code, ...codes])) {
++          const head = unseal(body, c);
++          if (head.readUInt32BE(0) !== 1) continue;
++          head.copy(body, 0);
++          code = c;
++          break;
++        }
 +      }
 +      if (body.length < 5 || body.readUInt32BE(0) !== 1) {
 +        seenKeyframe = false; // wrong or no key: skip to the next good keyframe
-+        clip.badKeyframes++;
++        dec.badKeyframes++;
 +        return;
 +      }
 +      seenKeyframe = true;
 +    }
 +    if (!seenKeyframe) return;
-+    if (firstMs !== undefined && ts - firstMs >= wantMs) {
-+      clip.done = true;
-+      return;
-+    }
-+    firstMs ??= ts;
-+    lastMs = ts;
-+    fps ||= f.raw.readUInt16LE(8);
-+    frames++;
-+    video.push(body);
++    onVideo({ body, ts, keyframe, fps: f.raw.readUInt16LE(8) });
 +  }
-+  const flush = () => {
-+    while (pending.length && !clip.done) take(pending.shift());
-+    pending.length = 0;
++  dec.flush = () => {
++    while (pending.length && code !== undefined) take(pending.shift());
 +  };
-+  clip.setCode = (c) => {
++  dec.setCode = (c) => {
 +    code = c;
-+    flush();
++    codes.add(c);
++    dec.flush();
 +  };
-+  clip.push = (f) => {
-+    if (clip.done) return;
++  dec.push = (f) => {
 +    if (code === undefined) pending.push(f);
 +    else take(f);
 +  };
++  return dec;
++}
++
++/**
++ * Collects a playback's frames into a clip as they arrive (a playRecording sink, on createFrameDecoder). The clip
++ * starts at the first good keyframe and is `done` at the first video frame `wantMs` or more after it (frame
++ * timestamps, not wall-clock time); frames from then on are dropped.
++ */
++export function createClipAssembler({ sn, p2pDid, wantMs }) {
++  const video = [];
++  const audio = [];
++  let firstMs;
++  let lastMs;
++  let fps = 0;
++  let frames = 0;
++  const clip = { done: false };
++  const dec = createFrameDecoder({
++    sn,
++    p2pDid,
++    onAudio: ({ body }) => {
++      if (!clip.done) audio.push(body);
++    },
++    onVideo: ({ body, ts, fps: rate }) => {
++      if (clip.done) return;
++      if (firstMs !== undefined && ts - firstMs >= wantMs) {
++        clip.done = true;
++        return;
++      }
++      firstMs ??= ts;
++      lastMs = ts;
++      fps ||= rate;
++      frames++;
++      video.push(body);
++    },
++  });
++  Object.defineProperty(clip, "badKeyframes", { get: () => dec.badKeyframes });
++  clip.setCode = (c) => dec.setCode(c);
++  clip.push = (f) => {
++    if (!clip.done) dec.push(f);
++  };
 +  /** `{ video, audio, fps, firstMs, lastMs, frames, durationMs, missingFrames }` for muxMp4, or undefined. */
 +  clip.result = () => {
-+    flush();
++    dec.flush();
 +    if (!video.length) return undefined;
 +    const rate = fps > 0 && fps <= 60 ? fps : 15;
 +    const durationMs = lastMs - firstMs;
@@ -337,11 +424,34 @@ index 0000000..9c36a1b
 +  return clip;
 +}
 +
++/** What a cancelled playback answers (a newer one took the camera). */
++const CANCELLED = Object.freeze({ status: 409, error: "replaced by a newer playback", cancelled: true });
++/** The playback-slot holders a clip takes the camera from. */
++const CLIP_PREEMPTS = new Set(["clip", "stream", "export"]);
++
++/** Sessions whose last playback was still sending when settleMaxMs ran out (see playRecording). */
++const unsettled = new WeakSet();
++
 +/**
-+ * Play `seconds` of the continuous recording from `begin` (Unix s), measured from the first kept frame, and answer
-+ * the clip (see createClipAssembler) or `{ status, error }`. Gives up when no media comes for `idleMs`, and at
-+ * `deadline`. When neither a key code nor media comes within `fallbackMs`, stops and asks again as level-2. The stop
-+ * is always sent, in each form the start was.
++ * Play the continuous recording from `begin` (Unix s) into `sink` until the sink is `done`, and answer the sink's
++ * `result()` plus `{ ended, settle }`, or `{ status, error, settle }`. The default sink collects `seconds` of footage,
++ * measured from the first kept frame, as a clip (createClipAssembler). A sink is `{ setCode(code), push(frame), done,
++ * result?() }`; `push` gets `{ video, signCode, raw }` for each media frame (createFrameDecoder decodes them).
++ *
++ * Gives up when no media comes for `idleMs`, and at `deadline`. When neither a key code nor media comes within
++ * `fallbackMs`, stops and asks again as level-2. `signal` (an AbortSignal) ends it early: `{ status: 409, cancelled:
++ * true }`. The stop is always sent, in each form the start was.
++ *
++ * Settling: after the stop the camera still sends the frames in flight. playRecording waits until none has come for
++ * `settleQuietMs` (at most `settleMaxMs` after the stop) before it answers, so the next playback on the camera
++ * doesn't receive this one's tail. `settle` reports what came: `{ frames, codes, lastMs, maxGapMs, waitedMs, quiet }`
++ * (trailing media frames, trailing 6001 key-code frames, when the last of either came, the longest wait for the next
++ * one counted from the stop, how long it waited, all in ms after the stop; quiet false when settleMaxMs cut the wait
++ * short). The log line says the same, for tuning the two timings from the live log.
++ *
++ * A late answer of a stopped playback can't spoil the next one: its 6001 key-code frames count as trailing frames
++ * (and the decoder tries every code it was sent), the 1700 answers aren't read here, and when a playback's settle was
++ * cut short the next one on that session drops the media that comes before its own key code.
 + */
 +export async function playRecording(
 +  session,
@@ -355,18 +465,37 @@ index 0000000..9c36a1b
 +    channel = 0,
 +    idleMs = 10_000,
 +    fallbackMs = 5_000,
++    settleQuietMs = 300,
++    settleMaxMs = 2_000,
 +    deadline,
++    signal,
++    sink,
 +    log = () => {},
 +  },
 +) {
 +  deadline ??= Date.now() + 45_000;
-+  const clip = createClipAssembler({ sn, p2pDid, wantMs: seconds * 1000 });
++  const clip = sink ?? createClipAssembler({ sn, p2pDid, wantMs: seconds * 1000 });
 +  const media = new Set([100 + channel, 101]);
 +  let anyMedia = false;
 +  let codeSeen = false;
 +  let lastMedia = Date.now();
++  let stoppedAt = 0;
++  const settle = { frames: 0, codes: 0, lastMs: 0, maxGapMs: 0, waitedMs: 0, quiet: true };
++  const trailing = () => {
++    const ms = Date.now() - stoppedAt;
++    settle.maxGapMs = Math.max(settle.maxGapMs, ms - settle.lastMs);
++    settle.lastMs = ms;
++  };
++  // The previous playback on this session didn't settle: what comes before this one's key code may be its tail.
++  let dropUntilCode = false;
++  let dropped = 0;
 +  const onData = (f) => {
 +    if (f.commandId === PLAYBACK && (f.channel === channel || f.channel === 0)) {
++      if (stoppedAt) {
++        settle.codes++;
++        trailing();
++        return;
++      }
 +      const text = Buffer.from(f.data ?? f.raw ?? [])
 +        .toString("latin1")
 +        .split("\0")[0];
@@ -377,6 +506,15 @@ index 0000000..9c36a1b
 +      return;
 +    }
 +    if ((f.commandId === CMD_VIDEO || f.commandId === CMD_AUDIO) && media.has(f.channel) && f.raw) {
++      if (stoppedAt) {
++        settle.frames++;
++        trailing();
++        return; // the tail of a stopped playback: not part of it
++      }
++      if (dropUntilCode && !codeSeen) {
++        dropped++;
++        return;
++      }
 +      anyMedia = true;
 +      lastMedia = Date.now();
 +      clip.push({ video: f.commandId === CMD_VIDEO, signCode: f.signCode, raw: Buffer.from(f.raw) });
@@ -412,6 +550,13 @@ index 0000000..9c36a1b
 +  checkContinuousRequest(stop);
 +  const startedVia = new Set();
 +  let ended = "done";
++  if (signal?.aborted) return { ...CANCELLED, settle };
++  const onAbort = () => {
++    // (an abort while the stopped playback settles keeps what it got: the camera is stopped already)
++    if (!stoppedAt) ended = "cancelled";
++  };
++  signal?.addEventListener?.("abort", onAbort);
++  dropUntilCode = unsettled.delete(session);
 +  session.on("data", onData);
 +  try {
 +    startedVia.add(false);
@@ -419,7 +564,11 @@ index 0000000..9c36a1b
 +    let since = Date.now();
 +    let triedLevel2 = false;
 +    while (!clip.done) {
-+      await sleep(100);
++      await sleep(signal ? 25 : 100); // (a cancel is noticed within 25 ms)
++      if (signal?.aborted) {
++        ended = "cancelled";
++        break;
++      }
 +      const now = Date.now();
 +      if (now >= deadline) {
 +        ended = "hard timeout";
@@ -439,6 +588,7 @@ index 0000000..9c36a1b
 +      }
 +    }
 +  } finally {
++    stoppedAt = Date.now();
 +    for (const level2 of startedVia) {
 +      try {
 +        sendRequest(session, stop, channel, level2);
@@ -446,14 +596,118 @@ index 0000000..9c36a1b
 +        /* the session went away */
 +      }
 +    }
-+    await sleep(300); // the last frames in flight
++    // The frames in flight: wait until the camera has been quiet for settleQuietMs (counted from the stop, or from
++    // the last trailing frame), at most settleMaxMs.
++    for (;;) {
++      const now = Date.now();
++      if (now - (stoppedAt + settle.lastMs) >= settleQuietMs) break;
++      if (now - stoppedAt >= settleMaxMs) {
++        settle.quiet = false;
++        break;
++      }
++      await sleep(10);
++    }
++    settle.waitedMs = Date.now() - stoppedAt;
++    if (!settle.quiet) unsettled.add(session);
 +    session.off?.("data", onData);
++    signal?.removeEventListener?.("abort", onAbort);
++    log(
++      `stopped (${ended}): ${settle.frames} trailing frames and ${settle.codes} key-code frames, the last ${settle.lastMs} ms` +
++        ` after the stop, the longest gap ${settle.maxGapMs} ms; ${settle.quiet ? "quiet" : "NOT quiet"} after` +
++        ` ${settle.waitedMs} ms (settleQuietMs ${settleQuietMs}, settleMaxMs ${settleMaxMs})` +
++        (dropped ? `; dropped ${dropped} frames of the previous playback's tail` : ""),
++    );
 +  }
-+  const out = clip.result();
-+  if (out) return { ...out, ended };
-+  if (!anyMedia) return { status: 504, error: "the camera sent no recording for that time" };
-+  if (!codeSeen) return { status: 504, error: "the camera sent no key code" };
-+  return { status: 502, error: "the recording could not be decrypted" };
++  if (ended === "cancelled") return { ...CANCELLED, settle };
++  const out = clip.result?.();
++  if (out) return { ...out, ended, settle };
++  if (!anyMedia) return { status: 504, error: "the camera sent no recording for that time", settle };
++  if (!codeSeen) return { status: 504, error: "the camera sent no key code", settle };
++  return { status: 502, error: "the recording could not be decrypted", settle };
++}
++
++/**
++ * The camera playback slot: one playback at a time per camera (the camera serves one; a clip, a stream and an
++ * export all take it). Every user of the camera's 6001 playback claims it first and releases it once its
++ * playRecording has answered (i.e. after the stop was sent and the camera settled).
++ *
++ *   claim(sn, { kind, key, preempt }) → { signal, release } | { busy: { kind, key } } | { superseded: true }
++ *     kind: "clip" | "stream" | "export" | "download" (free text, for logs and busy answers); key: what is played (for logs).
++ *     preempt: false (the default) answers `busy` while another holds the slot; true, or a function (holder) →
++ *     boolean, aborts the holder (its signal fires) and waits until it released, then takes the slot. Of several
++ *     claims waiting at once only the newest goes on; the older ones answer `superseded`.
++ *     signal: fires when a later claim preempts this one. release(): idempotent.
++ *   holder(sn) → { kind, key, since } | undefined
++ *   idle(sn) → a promise that resolves once nobody holds the camera's slot, nor waits to take it over (the slot
++ *     passes from a preempted holder to the claim that preempted it without being idle in between).
++ *   stopAll(maxMs) → bridge shutdown: aborts every holder and waits for their release, at most maxMs.
++ *
++ * Who preempts whom: a clip takes the camera from a clip, a stream or an export; a stream from all but an event
++ * download; an event download (1024, which can't be stopped halfway) from all; an export from none (it waits and
++ * resumes where it was).
++ */
++export function createPlaybackSlots({ log = () => {} } = {}) {
++  const slots = new Map(); // sn -> { kind, key, since, controller, released: Promise, resolve }
++  const generation = new Map(); // sn -> how many claims have been made (a waiting claim gives up when it isn't the newest)
++  const waiting = new Map(); // sn -> how many preempting claims wait for the holder's release
++  function take(sn, kind, key) {
++    let resolve;
++    const released = new Promise((r) => (resolve = r));
++    const slot = { kind, key, since: Date.now(), controller: new AbortController(), released, resolve };
++    slots.set(sn, slot);
++    let done = false;
++    return {
++      signal: slot.controller.signal,
++      release() {
++        if (done) return;
++        done = true;
++        if (slots.get(sn) === slot) slots.delete(sn);
++        resolve();
++      },
++    };
++  }
++  async function claim(sn, { kind = "playback", key = "", preempt = false } = {}) {
++    const gen = (generation.get(sn) ?? 0) + 1;
++    generation.set(sn, gen);
++    for (;;) {
++      const held = slots.get(sn);
++      if (!held) return take(sn, kind, key);
++      const info = { kind: held.kind, key: held.key, since: held.since };
++      const may = typeof preempt === "function" ? preempt(info) : preempt === true;
++      if (!may) return { busy: info };
++      if (!held.controller.signal.aborted) {
++        log(`playback slot ${sn}: ${kind} ${key} preempts ${held.kind} ${held.key}`);
++        held.controller.abort();
++      }
++      waiting.set(sn, (waiting.get(sn) ?? 0) + 1);
++      try {
++        await held.released;
++      } finally {
++        waiting.set(sn, waiting.get(sn) - 1);
++      }
++      if (generation.get(sn) !== gen) return { superseded: true };
++    }
++  }
++  function holder(sn) {
++    const s = slots.get(sn);
++    return s ? { kind: s.kind, key: s.key, since: s.since } : undefined;
++  }
++  async function idle(sn) {
++    for (let s = slots.get(sn); s; s = slots.get(sn)) {
++      await s.released;
++      // A claim waiting on this release takes the slot in the same tick: let it, then look again.
++      if (waiting.get(sn)) await new Promise((r) => setImmediate(r));
++    }
++  }
++  /** Bridge shutdown: every holder is told to stop (its camera gets the stop); waits for them, at most `maxMs`. */
++  async function stopAll(maxMs = 3000) {
++    const held = [...slots.values()];
++    for (const s of held) s.controller.abort();
++    let timer;
++    await Promise.race([Promise.all(held.map((s) => s.released)), new Promise((r) => (timer = setTimeout(r, maxMs)))]);
++    clearTimeout(timer);
++  }
++  return { claim, holder, idle, stopAll };
 +}
 +
 +/** A param value as on/off: numbers, "0"/"1", booleans, and base64 JSON ("ey…") like {"enable":1}. Else null. */
@@ -512,6 +766,8 @@ index 0000000..9c36a1b
 +    fallbackMs: 5_000,
 +    replyMs: 6_000,
 +    sdWaitMs: 3_000,
++    settleQuietMs: 300,
++    settleMaxMs: 2_000,
 +    ...ctx.continuousTimings,
 +  };
 +  const clipRoot = ctx.playbackDir ?? path.join(os.tmpdir(), "eufy-playback");
@@ -519,7 +775,9 @@ index 0000000..9c36a1b
 +  const lock = (fn) => (ctx.withDbLock ? ctx.withDbLock(fn) : fn());
 +  const log = (line) => ctx.eventLog?.(line);
 +  const timelines = new Map(); // `${sn}:${from}:${to}` -> { at, spans }
-+  const playing = new Map(); // sn -> { key, stationSn, promise }: one playback at a time per camera
++  const playing = new Map(); // sn -> { key, stationSn, slot, promise }: the clip asked for last (an ask for it shares it)
++  const slots = ctx.playbackSlots ?? createPlaybackSlots({ log }); // the camera's one playback (clip, stream, export)
++  const turns = new Map(); // stationSn -> a cancelled playback's DB-lock turn, offered for a moment (playInTurn)
 +  const clips = new Map(); // `${sn}-${start}-${seconds}-${speed}` -> { file, start, end, at }
 +  const reported = new Map(); // `${stationSn}:${channel}` -> { params, at }
 +  const sdInfo = new Map(); // stationSn -> { freeMb, at }
@@ -622,8 +880,60 @@ index 0000000..9c36a1b
 +  }
 +
 +  /**
++   * Run a camera playback inside the DB lock, and release its slot there once it has answered (the stop sent and the
++   * camera settled). `fn(deadline)` plays and answers. It runs in the lock turn a preempted playback hands over when
++   * that turn has `needMs` left (keeping the turn's end, so the lock is never held longer than one playback, hardMs),
++   * else at the back of the queue with `deadline`. A playback that answers cancelled offers what is left of its turn
++   * to the claim that preempted it: a jump doesn't wait behind the other stations' reads that queued meanwhile.
++   * Answers `fn`'s answer plus `turn: { handedOver, waitedMs }` (how long it waited for the lock).
++   */
++  function playInTurn(stationSn, slot, { deadline, needMs }, fn) {
++    const asked = Date.now();
++    return new Promise((resolve, reject) => {
++      const run = async (turn) => {
++        let rec;
++        try {
++          rec = await fn(Math.min(deadline, turn.ends));
++        } catch (e) {
++          slot.release();
++          reject(e);
++          return;
++        }
++        slot.release();
++        resolve({ ...rec, turn: { handedOver: turn.handedOver, waitedMs: turn.at - asked } });
++        if (rec?.cancelled) await offerTurn(stationSn, turn);
++      };
++      const offer = turns.get(stationSn);
++      if (offer && offer.ends - Date.now() >= needMs) {
++        turns.delete(stationSn);
++        offer.take(run);
++      } else {
++        // (the last playback's settle comes after the turn's end: the lock is held at most hardMs)
++        lock(() => run({ ends: Date.now() + t.hardMs - t.settleMaxMs, at: Date.now(), handedOver: false })).catch(
++          reject,
++        );
++      }
++    });
++  }
++  /** Offer the rest of a cancelled playback's lock turn for a moment: the claim that preempted it takes it at once. */
++  async function offerTurn(stationSn, turn) {
++    let taken;
++    const offer = { ends: turn.ends, take: (run) => (taken = run) };
++    turns.set(stationSn, offer);
++    // The preempting claim gets the slot in the microtasks after the release, and takes the offer synchronously.
++    await new Promise((r) => setImmediate(r));
++    if (turns.get(stationSn) === offer) turns.delete(stationSn);
++    if (taken) await taken({ ends: turn.ends, at: Date.now(), handedOver: true });
++  }
++
++  /**
 +   * A clip of the continuous recording as an mp4: `{ file, start, end }` (Unix ms of its first and last frame), built
-+   * once and kept for 10 minutes, or `{ status, error }`.
++   * once and kept for 10 minutes, or `{ status, error }` (`cancelled: true` when a newer playback replaced it).
++   *
++   * Policy: a clip preempts whatever plays on the camera (another clip, a stream, an export): what was asked last
++   * plays, and a jump never waits for the minute the panel fetches ahead. The same clip asked again shares the
++   * running one (unless that one is being cancelled). A cancelled clip answers 409 `{cancelled: true}` once the
++   * camera has settled; nothing retries it here.
 +   */
 +  async function continuousPlayback(sn, { start: startRaw, seconds: secondsRaw, speed: speedRaw } = {}) {
 +    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
@@ -642,18 +952,24 @@ index 0000000..9c36a1b
 +    const cached = clips.get(key);
 +    if (cached && Date.now() - cached.at < CLIP_TTL_MS && fs.existsSync(cached.file)) return cached;
 +    const running = playing.get(sn);
-+    if (running) {
-+      if (running.key === key) return running.promise; // the same clip: share it
-+      return { status: 409, error: "another playback is running on this camera" };
-+    }
++    if (running?.key === key && !running.slot?.signal.aborted) return running.promise; // the same clip: share it
 +    if (ctx.downloadRunning?.(cam.stationSn))
 +      return { status: 409, error: "an event download is running on this camera" };
 +    const session = sessionOf(cam);
 +    if (!session) return { status: 503, error: "the camera is not connected" };
-+    const deadline = Date.now() + t.hardMs;
-+    const promise = (async () => {
-+      const rec = await lock(async () => {
-+        if (deadline - Date.now() < t.idleMs) return { status: 504, error: "the camera's other reads took too long" };
++    const entry = { key, stationSn: cam.stationSn, slot: undefined, promise: undefined };
++    const asked = Date.now();
++    entry.promise = (async () => {
++      const slot = await slots.claim(cam.stationSn, { kind: "clip", key, preempt: (h) => CLIP_PREEMPTS.has(h.kind) });
++      if (slot.busy) return { status: 409, error: `another playback is running on this camera (${slot.busy.kind})` };
++      if (slot.superseded) return { ...CANCELLED };
++      entry.slot = slot;
++      const claimedMs = Date.now() - asked;
++      const deadline = Date.now() + t.hardMs;
++      const needMs = Math.min(t.hardMs, t.idleMs + seconds * 500); // the camera sends at 2-3x real time or faster
++      const rec = await playInTurn(cam.stationSn, slot, { deadline, needMs }, async (until) => {
++        if (slot.signal.aborted) return { ...CANCELLED };
++        if (until - Date.now() < t.idleMs) return { status: 504, error: "the camera's other reads took too long" };
 +        return playRecording(session, {
 +          sn,
 +          accountId: cam.accountId,
@@ -664,35 +980,45 @@ index 0000000..9c36a1b
 +          channel: cam.channel,
 +          idleMs: t.idleMs,
 +          fallbackMs: t.fallbackMs,
-+          deadline,
++          settleQuietMs: t.settleQuietMs,
++          settleMaxMs: t.settleMaxMs,
++          deadline: until,
++          signal: slot.signal,
 +          log: (line) => log(`/playback ${sn}: ${line}`),
 +        });
 +      });
++      // For the jump latency in the log: waiting for the camera (a preempted playback's stop and settle), for the
++      // DB lock (or a handed-over turn), and the playback itself.
++      const took = `slot ${claimedMs} ms, lock ${rec.turn.waitedMs} ms${rec.turn.handedOver ? " (handed over)" : ""}, total ${Date.now() - asked} ms`;
 +      if (!rec.video) {
-+        log(`/playback ${sn} ${start} → ${rec.status} ${rec.error}`);
-+        return rec;
++        log(`/playback ${sn} ${start}+${seconds}s → ${rec.status} ${rec.error} (${took})`);
++        const { turn, ...out } = rec;
++        return out;
 +      }
 +      const dir = path.join(clipRoot, sn);
 +      const file = path.join(dir, `${start}-${seconds}-${speed}.mp4`);
 +      await fs.promises.mkdir(dir, { recursive: true });
 +      await mux(rec, file);
-+      const entry = { file, start: rec.firstMs, end: rec.lastMs, at: Date.now() };
-+      clips.set(key, entry);
-+      return entry;
++      const made = { file, start: rec.firstMs, end: rec.lastMs, at: Date.now() };
++      clips.set(key, made);
++      log(`/playback ${sn} ${start}+${seconds}s → 200 (${took})`);
++      return made;
 +    })()
 +      .catch((e) => {
 +        log(`/playback ${sn} ${start} → 502 ${e?.message ?? e}`);
 +        return { status: 502, error: "the playback failed" };
 +      })
-+      .finally(() => playing.delete(sn));
-+    playing.set(sn, { key, stationSn: cam.stationSn, promise });
-+    return promise;
++      .finally(() => {
++        entry.slot?.release();
++        if (playing.get(sn) === entry) playing.delete(sn);
++      });
++    playing.set(sn, entry);
++    return entry.promise;
 +  }
 +
-+  /** The playback running on a station's camera, as a promise that settles when it ends, or undefined. */
++  /** A promise that settles once no playback (clip, stream or export) holds the station's camera, or undefined. */
 +  function playbackFor(stationSn) {
-+    for (const p of playing.values()) if (p.stationSn === stationSn) return p.promise;
-+    return undefined;
++    return slots.holder(stationSn) ? slots.idle(stationSn) : undefined;
 +  }
 +
 +  /** The settings the camera reported last: its own channel's, else its station's newest. */
@@ -740,7 +1066,18 @@ index 0000000..9c36a1b
 +    };
 +  }
 +
-+  return { continuousTimeline, continuousPlayback, recordingStatus, playbackFor };
++  // For the other users of the camera's playback (a stream, an export): the slot, the camera and its session, and
++  // the timings. They claim `playbackSlots` before playRecording and release it after.
++  return {
++    continuousTimeline,
++    continuousPlayback,
++    recordingStatus,
++    playbackFor,
++    playbackSlots: slots,
++    continuousCamera: cameraFor,
++    continuousSession: sessionOf,
++    continuousTimings: t,
++  };
 +}
 diff --git a/src/device-view.mjs b/src/device-view.mjs
 index a15180b..791b4ed 100644
@@ -758,7 +1095,7 @@ index a15180b..791b4ed 100644
    }
  
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index 653f20b..a20ca97 100644
+index 653f20b..5ba06e1 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
 @@ -10,6 +10,7 @@ import { liveFeedOpener } from "./live-feed.mjs";
@@ -810,7 +1147,7 @@ index 653f20b..a20ca97 100644
  
    /** The persisted image when it was written after `since` and differs from `jpeg`, else undefined. */
    async function diskCopyNewerThan(file, since, jpeg) {
-@@ -456,6 +484,65 @@ export function createHttpHandler(ctx) {
+@@ -456,6 +484,117 @@ export function createHttpHandler(ctx) {
        }
      }
  
@@ -860,7 +1197,9 @@ index 653f20b..a20ca97 100644
 +        seconds: q.get("seconds"),
 +        speed: q.get("speed"),
 +      })) ?? { status: 404, error: "unsupported" };
-+      if (!r.file) return json(res, r.status ?? 404, { error: r.error ?? "no clip" });
++      // A clip a newer playback replaced: 409 with cancelled, so a client tells it from a busy camera.
++      if (!r.file)
++        return json(res, r.status ?? 404, { error: r.error ?? "no clip", ...(r.cancelled ? { cancelled: true } : {}) });
 +      return serveFileRange(req, res, r.file, {
 +        "content-type": "video/mp4",
 +        "cache-control": "private, max-age=600",
@@ -869,6 +1208,56 @@ index 653f20b..a20ca97 100644
 +        "access-control-expose-headers": "X-Clip-Start, X-Clip-End",
 +      });
 +    }
++    // A range of the continuous recording as one mp4, made by a job (see playback-export.mjs):
++    // POST /export/<sn>?start&end, GET /export/<id>, GET /export/<id>/file, DELETE /export/<id>.
++    if (kind === "export" && sn) {
++      const q = url.searchParams;
++      const id = sn;
++      const sub = url.pathname.split("/")[3];
++      if (req.method === "POST" && !sub) {
++        const r = (await ctx.startExport?.(sn, q.get("start"), q.get("end"))) ?? { status: 404, error: "unsupported" };
++        return json(res, r.status, r.body ?? { error: r.error });
++      }
++      if (req.method === "DELETE" && !sub) {
++        const r = ctx.cancelExport?.(id) ?? { status: 404, error: "unsupported" };
++        return json(res, r.status, r.body ?? { error: r.error });
++      }
++      if (req.method === "GET" && sub === "file") {
++        const r = ctx.exportFile?.(id) ?? { status: 404, error: "unsupported" };
++        if (!r.file) return json(res, r.status, { error: r.error });
++        return serveFileRange(req, res, r.file, {
++          "content-type": "video/mp4",
++          "cache-control": "private, max-age=600",
++          "x-clip-start": String(r.start),
++          "x-clip-end": String(r.end),
++          "access-control-expose-headers": "X-Clip-Start, X-Clip-End",
++        });
++      }
++      if (req.method === "GET" && !sub) {
++        const r = ctx.exportStatus?.(id) ?? { status: 404, error: "unsupported" };
++        return json(res, r.status, r.body ?? { error: r.error });
++      }
++      return json(res, 405, { error: "method not allowed" });
++    }
++    // The continuous recording as a growing HLS playlist that plays from its first segments (playback-stream.mjs).
++    if (kind === "hls" && sn) {
++      const r = (await ctx.playbackStreamRequest?.(req.method, url)) ?? { status: 404, error: "unsupported" };
++      if (r.file)
++        return serveFileRange(req, res, r.file, { "content-type": r.type, "cache-control": "private, max-age=3600" });
++      if (r.text !== undefined) {
++        res.writeHead(200, {
++          "content-type": r.type,
++          "content-length": Buffer.byteLength(r.text),
++          "cache-control": "no-cache",
++        });
++        return res.end(r.text);
++      }
++      return json(
++        res,
++        r.status,
++        r.status === 200 ? r.body : { error: r.error, ...(r.reason ? { reason: r.reason } : {}) },
++      );
++    }
 +    if (kind === "recording-status" && sn) {
 +      const r = (await ctx.recordingStatus?.(sn)) ?? { status: 404, error: "unsupported" };
 +      return json(res, r.status, r.status === 200 ? r.body : { error: r.error });
@@ -876,7 +1265,7 @@ index 653f20b..a20ca97 100644
      // The recording a HomeBase 2 stored for this camera's latest detection, as an mp4 (see clip.mjs).
      if (kind === "clip" && sn) {
        const clip = (await ctx.clipFor?.(sn)) ?? { status: 404, error: "clips unavailable" };
-@@ -744,6 +831,21 @@ export function createHttpHandler(ctx) {
+@@ -744,6 +883,21 @@ export function createHttpHandler(ctx) {
        }
      }
  
@@ -898,6 +1287,1186 @@ index 653f20b..a20ca97 100644
      return json(res, 404, { error: "not found" });
    };
  }
+diff --git a/src/mpegts.mjs b/src/mpegts.mjs
+new file mode 100644
+index 0000000..3d06fef
+--- /dev/null
++++ b/src/mpegts.mjs
+@@ -0,0 +1,196 @@
++// A minimal MPEG-TS writer for HLS segments: H.264 (Annex-B) video and ADTS AAC audio, with the timestamps the
++// caller gives. Used by playback-stream.mjs, which writes the continuous recording as HLS while the camera plays it:
++// each segment starts with a PAT and a PMT, video PES packets carry a PCR in their first TS packet and the random
++// access flag on keyframes, and every access unit starts with an access unit delimiter (as ffmpeg's mpegts muxer
++// writes it, and as Apple's HLS authoring spec expects). No ffmpeg: the frame times come from the camera's own clock,
++// which a raw elementary stream piped into ffmpeg would lose.
++//
++// Layout: PMT on PID 0x1000, video (stream type 0x1B) on 0x100, which also carries the PCR, audio (0x0F, ADTS AAC)
++// on 0x101. Timestamps are 90 kHz; PTS only (the camera's H.264 has no B-frames, so DTS = PTS).
++
++const PACKET = 188;
++const PID_PAT = 0x0000;
++const PID_PMT = 0x1000;
++export const PID_VIDEO = 0x100;
++export const PID_AUDIO = 0x101;
++const AUD = Buffer.from([0, 0, 0, 1, 0x09, 0xf0]); // access unit delimiter: any slice type
++/** The PCR runs this far (90 kHz) behind the video's PTS, as a decoder buffer. */
++const PCR_LEAD = 9000;
++
++const CRC_TABLE = (() => {
++  const t = new Uint32Array(256);
++  for (let i = 0; i < 256; i++) {
++    let c = i << 24;
++    for (let k = 0; k < 8; k++) c = c & 0x80000000 ? (c << 1) ^ 0x04c11db7 : c << 1;
++    t[i] = c >>> 0;
++  }
++  return t;
++})();
++
++/** MPEG-2 CRC-32 (polynomial 0x04C11DB7, initial 0xFFFFFFFF, not reflected), as PSI sections end with. */
++export function crc32mpeg(buf) {
++  let crc = 0xffffffff;
++  for (const b of buf) crc = ((crc << 8) ^ CRC_TABLE[((crc >>> 24) ^ b) & 0xff]) >>> 0;
++  return crc >>> 0;
++}
++
++/** A 33-bit 90 kHz timestamp as the 5 PES bytes, with the 4-bit `prefix` (2: PTS only, 3: PTS then DTS, 1: DTS). */
++function timestamp(prefix, ts) {
++  const t = ((ts % 2 ** 33) + 2 ** 33) % 2 ** 33;
++  const hi = Math.floor(t / 2 ** 30) & 0x07;
++  const mid = Math.floor(t / 2 ** 15) & 0x7fff;
++  const lo = t & 0x7fff;
++  return Buffer.from([
++    (prefix << 4) | (hi << 1) | 1,
++    mid >> 7,
++    ((mid & 0x7f) << 1) | 1,
++    lo >> 7,
++    ((lo & 0x7f) << 1) | 1,
++  ]);
++}
++
++/** A PCR (33-bit 90 kHz base, extension 0) as its 6 adaptation-field bytes. */
++function pcrBytes(base) {
++  const b = ((base % 2 ** 33) + 2 ** 33) % 2 ** 33;
++  const top = Math.floor(b / 2); // the upper 32 bits
++  return Buffer.from([
++    (top >>> 24) & 0xff,
++    (top >>> 16) & 0xff,
++    (top >>> 8) & 0xff,
++    top & 0xff,
++    ((b & 1) << 7) | 0x7e,
++    0,
++  ]);
++}
++
++/** One PSI section (PAT or PMT) in a TS packet: pointer field, the section with its CRC, 0xFF padding. */
++function psiPacket(pid, cc, section) {
++  const crc = Buffer.alloc(4);
++  crc.writeUInt32BE(crc32mpeg(section));
++  const pkt = Buffer.alloc(PACKET, 0xff);
++  pkt[0] = 0x47;
++  pkt[1] = 0x40 | (pid >> 8); // payload unit start
++  pkt[2] = pid & 0xff;
++  pkt[3] = 0x10 | (cc & 0x0f); // payload only
++  pkt[4] = 0; // pointer field
++  section.copy(pkt, 5);
++  crc.copy(pkt, 5 + section.length);
++  return pkt;
++}
++
++function patSection() {
++  // table 0, section length 13, transport stream 1, version 0 current, section 0 of 0, program 1 → PMT PID
++  return Buffer.from([0x00, 0xb0, 13, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe0 | (PID_PMT >> 8), PID_PMT & 0xff]);
++}
++
++function pmtSection(audio) {
++  const streams = [[0x1b, PID_VIDEO], ...(audio ? [[0x0f, PID_AUDIO]] : [])];
++  const length = 13 + streams.length * 5; // after the length field: 9 header bytes, the streams, the CRC
++  const s = [0x02, 0xb0 | (length >> 8), length & 0xff, 0x00, 0x01, 0xc1, 0x00, 0x00];
++  s.push(0xe0 | (PID_VIDEO >> 8), PID_VIDEO & 0xff, 0xf0, 0x00); // PCR PID, no program info
++  for (const [type, pid] of streams) s.push(type, 0xe0 | (pid >> 8), pid & 0xff, 0xf0, 0x00);
++  return Buffer.from(s);
++}
++
++/** An adaptation field of exactly `size` bytes (size >= 1): flags, an optional PCR, then stuffing. */
++function adaptation(size, { pcr, randomAccess } = {}) {
++  const af = Buffer.alloc(size, 0xff);
++  af[0] = size - 1;
++  if (size >= 2) {
++    af[1] = (randomAccess ? 0x40 : 0) | (pcr !== undefined ? 0x10 : 0);
++    if (pcr !== undefined) pcrBytes(pcr).copy(af, 2);
++  }
++  return af;
++}
++
++/** Whether Annex-B `body` starts with an access unit delimiter (NAL type 9). */
++function startsWithAud(body) {
++  const off = body[2] === 1 ? 3 : 4;
++  return body.length > off && (body[off] & 0x1f) === 9;
++}
++
++/** The sample rates of the ADTS sampling-frequency index. */
++const ADTS_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
++
++/**
++ * The ADTS frames in `buf`: `[{ offset, length, samples, rate }]`, stopping at the first byte that isn't a frame. A
++ * camera audio packet usually holds one.
++ */
++export function adtsFrames(buf) {
++  const out = [];
++  let off = 0;
++  while (off + 7 <= buf.length && buf[off] === 0xff && (buf[off + 1] & 0xf0) === 0xf0) {
++    const length = ((buf[off + 3] & 0x03) << 11) | (buf[off + 4] << 3) | (buf[off + 5] >> 5);
++    const rate = ADTS_RATES[(buf[off + 2] >> 2) & 0x0f];
++    if (length < 7 || off + length > buf.length || !rate) break;
++    out.push({ offset: off, length, samples: 1024 * ((buf[off + 6] & 0x03) + 1), rate });
++    off += length;
++  }
++  return out;
++}
++
++/**
++ * A TS writer with its own continuity counters (kept across segments, as one stream).
++ *
++ *   start(): the PAT and PMT that open a segment
++ *   video({ body, pts, keyframe }): one access unit (Annex-B), PTS in 90 kHz, as TS packets
++ *   audio({ body, pts }): ADTS frame(s), as TS packets
++ *
++ * `audio: false` leaves the audio stream out of the PMT (a stream without sound must not announce one, or a player
++ * waits for it).
++ */
++export function createTsWriter({ audio = true } = {}) {
++  const cc = new Map();
++  const next = (pid) => {
++    const c = cc.get(pid) ?? 0;
++    cc.set(pid, (c + 1) & 0x0f);
++    return c;
++  };
++  /** A PES packet's bytes split into TS packets on `pid`; the first carries the adaptation field `first`. */
++  function packetize(pid, pes, first = {}) {
++    const wantsAf = first.pcr !== undefined || first.randomAccess;
++    const out = [];
++    let off = 0;
++    let isFirst = true;
++    while (off < pes.length) {
++      const minAf = isFirst && wantsAf ? (first.pcr !== undefined ? 8 : 2) : 0;
++      const payload = Math.min(pes.length - off, 184 - minAf);
++      const afSize = 184 - payload; // stuffing goes in the adaptation field
++      const pkt = Buffer.alloc(PACKET);
++      pkt[0] = 0x47;
++      pkt[1] = (isFirst ? 0x40 : 0) | (pid >> 8);
++      pkt[2] = pid & 0xff;
++      pkt[3] = (afSize ? 0x30 : 0x10) | next(pid);
++      if (afSize) adaptation(afSize, isFirst ? first : {}).copy(pkt, 4);
++      pes.copy(pkt, 4 + afSize, off, off + payload);
++      out.push(pkt);
++      off += payload;
++      isFirst = false;
++    }
++    return Buffer.concat(out);
++  }
++  return {
++    start() {
++      return Buffer.concat([
++        psiPacket(PID_PAT, next(PID_PAT), patSection()),
++        psiPacket(PID_PMT, next(PID_PMT), pmtSection(audio)),
++      ]);
++    },
++    video({ body, pts, keyframe }) {
++      const data = startsWithAud(body) ? body : Buffer.concat([AUD, body]);
++      // stream 0xE0, length 0 (unbounded, allowed for video), data alignment, PTS only
++      const header = Buffer.concat([Buffer.from([0, 0, 1, 0xe0, 0, 0, 0x84, 0x80, 5]), timestamp(2, pts)]);
++      return packetize(PID_VIDEO, Buffer.concat([header, data]), { pcr: pts - PCR_LEAD, randomAccess: keyframe });
++    },
++    audio({ body, pts }) {
++      if (!audio) return Buffer.alloc(0);
++      const length = 3 + 5 + body.length; // the bytes after the length field
++      if (length > 0xffff) return Buffer.alloc(0);
++      const header = Buffer.concat([
++        Buffer.from([0, 0, 1, 0xc0, length >> 8, length & 0xff, 0x84, 0x80, 5]),
++        timestamp(2, pts),
++      ]);
++      return packetize(PID_AUDIO, Buffer.concat([header, body]));
++    },
++  };
++}
+diff --git a/src/playback-export.mjs b/src/playback-export.mjs
+new file mode 100644
+index 0000000..a212146
+--- /dev/null
++++ b/src/playback-export.mjs
+@@ -0,0 +1,410 @@
++// /export: one mp4 of a chosen range of a standalone indoor camera's continuous recording (see continuous.mjs), made
++// by a job rather than one long request.
++//
++//   POST   /export/<sn>?start=<s>&end=<s>   → 202 status. Unix seconds; at most maxS long, ending in the past.
++//   GET    /export/<id>                     → status
++//   GET    /export/<id>/file                → the mp4 (with range requests), once the state is "done"
++//   DELETE /export/<id>                     → cancels it (its file goes too)
++//
++// Status: { id, sn, start, end, state, progress, done_ms, waiting_for, first_ms, last_ms, gaps, size, error, at }
++//   state: waiting (the camera plays something else, or a download runs) | running | muxing | done | failed |
++//          cancelled. progress 0..1. first_ms/last_ms: the first and last frame's Unix ms. gaps: [{from_ms, to_ms}]
++//          where the recording (or a join) skipped more than a second.
++//
++// How: the range is played in pieces of at most pieceS seconds of footage, each its own playRecording inside the DB
++// lock and under the hardMs deadline, so neither the lock (shared with every station) nor the camera is held long.
++// Frames go to disk a GOP at a time. A piece ends at a keyframe, and the next piece asks the camera for that second
++// (begin_time is whole seconds) and skips what comes before that keyframe, so the pieces join without a re-encode
++// and without losing a frame. The first piece keeps the GOP the start falls in, so the file starts at most one GOP
++// before `start`; it ends with the last frame before `end`. Gaps in the recording are left out (the video jumps).
++//
++// The camera's playback slot (continuous.mjs): an export never takes it from anyone; a clip or a stream may take it
++// from an export. The piece in progress is then dropped back to its last whole GOP, and the export goes on once the
++// camera has been free for resumeMs. One export per camera at a time.
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import crypto from "node:crypto";
++import { execFile } from "node:child_process";
++import { createFrameDecoder, playRecording } from "./continuous.mjs";
++import { muxArgs } from "./clip.mjs";
++
++const sleep = (ms, signal) =>
++  new Promise((resolve) => {
++    const timer = setTimeout(done, ms);
++    function done() {
++      clearTimeout(timer);
++      signal?.removeEventListener?.("abort", done);
++      resolve();
++    }
++    signal?.addEventListener?.("abort", done, { once: true });
++  });
++const SN_RE = /^[A-Z0-9]{8,24}$/;
++const ID_RE = /^[a-f0-9]{16}$/;
++const GAP_MS = 1_000; // a jump between frames longer than this is reported as a gap
++const ACTIVE = new Set(["waiting", "running", "muxing"]);
++
++/** Run ffmpeg with `args`; rejects with its last error line. */
++function runFfmpeg(args) {
++  return new Promise((resolve, reject) =>
++    execFile("ffmpeg", args, { timeout: 10 * 60_000 }, (e, _out, err) =>
++      e
++        ? reject(
++            new Error(
++              `ffmpeg: ${String(err || e.message)
++                .trim()
++                .slice(-200)}`,
++            ),
++          )
++        : resolve(),
++    ),
++  );
++}
++
++/**
++ * A playRecording sink for one piece of an export. Writes whole GOPs through `writeGop(gop)`
++ * (`{ video: [Buffer], audio: [Buffer], keyMs, lastMs, frames, fps }`) and keeps the job's place in `job`:
++ *   job.cursorMs  the keyframe the next piece starts at (on the first piece: the range's start)
++ *   job.started   whether any footage was kept yet
++ *   job.complete  set once a frame at or after job.endMs came (or the recording ended)
++ * The piece is `done` at the first keyframe at or after `pieceEndMs`, or when the job is complete.
++ */
++export function createExportSink({ sn, p2pDid, job, pieceEndMs, writeGop }) {
++  let gop = null; // the GOP being collected
++  if (!job.frames) job.started = false; // nothing written yet (an earlier piece was cut short): start over
++  let skipping = job.frames > 0; // a later piece: skip to the keyframe at job.cursorMs
++  const sink = { done: false };
++  const startMs = job.startMs;
++  const newGop = (f) => ({ video: [f.body], audio: [], keyMs: f.ts, lastMs: f.ts, frames: 1, fps: f.fps });
++  const flush = () => {
++    if (gop) writeGop(gop);
++    gop = null;
++  };
++  const finish = () => {
++    flush();
++    job.complete = true;
++    sink.done = true;
++  };
++  const dec = createFrameDecoder({
++    sn,
++    p2pDid,
++    onAudio: ({ body }) => {
++      if (gop && !sink.done) gop.audio.push(body);
++    },
++    onVideo: (f) => {
++      if (sink.done) return;
++      if (f.ts >= job.endMs) return finish(); // the last frame before `end` was the one before this
++      if (job.started && gop && f.ts - gop.lastMs > GAP_MS) job.gaps.push({ from_ms: gop.lastMs, to_ms: f.ts });
++      if (f.keyframe) {
++        if (skipping) {
++          if (f.ts < job.cursorMs) return; // before where the last piece ended: had already
++          skipping = false;
++          if (f.ts - job.cursorMs > GAP_MS) job.gaps.push({ from_ms: job.cursorMs, to_ms: f.ts });
++          gop = newGop(f);
++          return;
++        }
++        if (!job.started) {
++          // First piece: keep the last keyframe at or before the start (the GOP the start falls in).
++          if (f.ts <= startMs || !gop) {
++            if (f.ts > startMs && f.ts - startMs > GAP_MS) job.gaps.push({ from_ms: startMs, to_ms: f.ts });
++            gop = newGop(f);
++            if (f.ts > startMs) job.started = true;
++            return;
++          }
++          job.started = true; // a keyframe after the start, with the start's GOP collected: write that
++        }
++        flush();
++        job.cursorMs = f.ts;
++        if (f.ts >= pieceEndMs) {
++          sink.done = true; // the next piece starts at this keyframe
++          return;
++        }
++        gop = newGop(f);
++        return;
++      }
++      if (!gop) return; // a P-frame without its keyframe
++      if (!job.started && f.ts >= startMs) job.started = true;
++      gop.video.push(f.body);
++      gop.lastMs = f.ts;
++      gop.frames++;
++    },
++  });
++  sink.setCode = (c) => dec.setCode(c);
++  sink.push = (f) => {
++    if (!sink.done) dec.push(f);
++  };
++  /** The recording ended before `end` (the camera went quiet): keep the GOP in hand and finish. */
++  sink.endOfRecording = () => {
++    if (job.started) finish();
++  };
++  return sink;
++}
++
++export function createExports(ctx) {
++  const t = {
++    maxS: 30 * 60, // the longest range
++    pieceS: 90, // footage per piece: about 30 s on the camera at 3x, well inside hardMs
++    resumeMs: 3_000, // how long the camera must be free before an export takes it again
++    pollMs: 2_000,
++    keepMs: 60 * 60_000, // a finished export's file is kept this long
++    jobMs: 2 * 60 * 60_000, // an export that isn't done after this fails
++    edgeS: 20, // `end` must be at least this far in the past
++    ...ctx.exportTimings,
++  };
++  const root = ctx.exportDir ?? path.join(os.tmpdir(), "eufy-export");
++  const ffmpeg = ctx.runFfmpeg ?? runFfmpeg;
++  const lock = (fn) => (ctx.withDbLock ? ctx.withDbLock(fn) : fn());
++  const log = (line) => ctx.eventLog?.(line);
++  const jobs = new Map(); // id -> job
++
++  void fs.promises.rm(root, { recursive: true, force: true }).catch(() => {}); // an earlier run's files are stale
++
++  const statusOf = (j) => ({
++    id: j.id,
++    sn: j.sn,
++    start: j.start,
++    end: j.end,
++    state: j.state,
++    progress:
++      j.state === "done" ? 1 : Math.max(0, Math.min(1, (j.doneMs - j.startMs) / Math.max(1, j.endMs - j.startMs))),
++    done_ms: j.doneMs,
++    waiting_for: j.state === "waiting" ? j.waitingFor : null,
++    first_ms: j.firstMs ?? null,
++    last_ms: j.lastMs ?? null,
++    gaps: j.gaps,
++    size: j.size ?? null,
++    error: j.error ?? null,
++    at: Math.floor(j.at / 1000),
++  });
++
++  function prune() {
++    for (const [id, j] of jobs) {
++      if (ACTIVE.has(j.state) || Date.now() - j.at < t.keepMs) continue;
++      jobs.delete(id);
++      void fs.promises.rm(j.dir, { recursive: true, force: true }).catch(() => {});
++    }
++  }
++
++  async function startExport(sn, startRaw, endRaw) {
++    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
++    const start = Number(startRaw);
++    const end = Number(endRaw);
++    if (!Number.isInteger(start) || !Number.isInteger(end) || start <= 0 || end <= start)
++      return { status: 400, error: "start and end must be Unix seconds, start before end" };
++    if (end - start > t.maxS) return { status: 400, error: `at most ${Math.round(t.maxS / 60)} minutes` };
++    if (end > Date.now() / 1000 - t.edgeS) return { status: 400, error: "that range isn't recorded yet" };
++    if (!ctx.continuousCamera || !ctx.playbackSlots) return { status: 404, error: "unsupported" };
++    const cam = await ctx.continuousCamera(sn);
++    if (!cam.dev) return cam;
++    prune();
++    for (const j of jobs.values())
++      if (j.sn === sn && ACTIVE.has(j.state))
++        return { status: 409, error: "an export is already running on this camera" };
++    const id = crypto.randomBytes(8).toString("hex");
++    const dir = path.join(root, id);
++    const job = {
++      id,
++      sn,
++      cam,
++      start,
++      end,
++      startMs: start * 1000,
++      endMs: end * 1000,
++      cursorMs: start * 1000,
++      doneMs: start * 1000,
++      started: false,
++      complete: false,
++      gaps: [],
++      frames: 0,
++      fps: 0,
++      state: "waiting",
++      waitingFor: null,
++      at: Date.now(),
++      dir,
++      files: {
++        video: path.join(dir, "video.h264"),
++        audio: path.join(dir, "audio.aac"),
++        mp4: path.join(dir, `${id}.mp4`),
++      },
++      hasAudio: false,
++      cancel: new AbortController(),
++    };
++    jobs.set(id, job);
++    await fs.promises.mkdir(dir, { recursive: true });
++    log(`/export ${sn} ${id}: ${start}–${end} (${end - start} s)`);
++    void run(job);
++    return { status: 202, body: statusOf(job) };
++  }
++
++  /** Append a GOP to the job's raw streams (in order: writes are chained). */
++  function writer(job) {
++    let chain = Promise.resolve();
++    const write = (gop) => {
++      job.firstMs ??= gop.keyMs;
++      job.lastMs = gop.lastMs;
++      job.doneMs = gop.lastMs;
++      job.frames += gop.frames;
++      job.fps ||= gop.fps;
++      if (gop.audio.length) job.hasAudio = true;
++      const video = Buffer.concat(gop.video);
++      const audio = Buffer.concat(gop.audio);
++      chain = chain.then(async () => {
++        await fs.promises.appendFile(job.files.video, video);
++        if (audio.length) await fs.promises.appendFile(job.files.audio, audio);
++      });
++    };
++    write.settled = () => chain;
++    return write;
++  }
++
++  async function run(job) {
++    const write = writer(job);
++    const slots = ctx.playbackSlots;
++    const stationSn = job.cam.stationSn;
++    const until = job.at + t.jobMs;
++    let fruitless = 0;
++    try {
++      while (!job.complete) {
++        if (job.cancel.signal.aborted) throw Object.assign(new Error("cancelled"), { cancelled: true });
++        if (Date.now() > until) throw new Error("it took too long");
++        // Wait for the camera: a clip or stream on it, or an event download, goes first.
++        const holder = slots.holder(stationSn);
++        if (holder || ctx.downloadRunning?.(stationSn)) {
++          job.state = "waiting";
++          job.waitingFor = holder?.kind ?? "download";
++          if (holder) {
++            const stopWaiting = new AbortController(); // (so the fallback timer doesn't outlive the wait)
++            await Promise.race([
++              slots.idle(stationSn),
++              sleep(t.jobMs, AbortSignal.any([job.cancel.signal, stopWaiting.signal])),
++            ]);
++            stopWaiting.abort();
++          } else await sleep(t.pollMs, job.cancel.signal);
++          await sleep(t.resumeMs, job.cancel.signal);
++          continue;
++        }
++        const slot = await slots.claim(stationSn, { kind: "export", key: job.id, preempt: false });
++        if (slot.busy || slot.superseded) continue;
++        job.state = "running";
++        job.waitingFor = null;
++        const session = ctx.continuousSession(job.cam);
++        if (!session) {
++          slot.release();
++          job.state = "waiting";
++          job.waitingFor = "connection";
++          await sleep(t.pollMs * 5, job.cancel.signal);
++          continue;
++        }
++        const before = job.cursorMs;
++        const beforeFrames = job.frames;
++        const sink = createExportSink({
++          sn: job.sn,
++          p2pDid: job.cam.p2pDid,
++          job,
++          pieceEndMs: job.cursorMs + t.pieceS * 1000,
++          writeGop: write,
++        });
++        let rec;
++        try {
++          rec = await lock(async () => {
++            if (slot.signal.aborted || job.cancel.signal.aborted) return { status: 409, cancelled: true };
++            const timings = ctx.continuousTimings ?? {};
++            return playRecording(session, {
++              sn: job.sn,
++              accountId: job.cam.accountId,
++              p2pDid: job.cam.p2pDid,
++              begin: Math.floor(job.cursorMs / 1000),
++              seconds: t.pieceS,
++              speed: 1,
++              channel: job.cam.channel,
++              idleMs: timings.idleMs,
++              fallbackMs: timings.fallbackMs,
++              settleQuietMs: timings.settleQuietMs,
++              settleMaxMs: timings.settleMaxMs,
++              // (its settle comes after the deadline: the lock is held at most hardMs)
++              deadline: Date.now() + (timings.hardMs ?? 45_000) - (timings.settleMaxMs ?? 2_000),
++              signal: AbortSignal.any([slot.signal, job.cancel.signal]),
++              sink,
++              log: (line) => log(`/export ${job.sn} ${job.id}: ${line}`),
++            });
++          });
++        } finally {
++          slot.release();
++        }
++        await write.settled();
++        if (rec?.cancelled) {
++          if (job.cancel.signal.aborted) continue; // the user's cancel: handled at the top
++          log(`/export ${job.sn} ${job.id}: paused for a playback at ${new Date(job.cursorMs).toISOString()}`);
++          continue; // a clip or stream took the camera: resume at the cursor once it's free
++        }
++        if (rec?.ended === "stream went quiet" || rec?.status === 504) {
++          if (job.started) sink.endOfRecording?.(); // the recording stops before `end`: what we have is all
++          if (!job.started && rec?.status === 504) throw new Error("nothing was recorded in that range");
++        }
++        if (job.cursorMs === before && job.frames === beforeFrames && !job.complete) {
++          if (++fruitless >= 3) throw new Error(rec?.error ?? "the camera sent nothing for this part of the range");
++        } else fruitless = 0;
++      }
++      await write.settled();
++      if (!job.frames) throw new Error("nothing was recorded in that range");
++      job.state = "muxing";
++      const args = muxArgs(
++        {
++          audio: job.hasAudio ? [1] : null,
++          fps: job.fps > 0 && job.fps <= 60 ? job.fps : 15,
++          frames: job.frames,
++          missingFrames: 0, // gaps are left out, not stretched over
++          durationMs: job.lastMs - job.firstMs,
++        },
++        job.files.video,
++        job.files.audio,
++        job.files.mp4,
++      );
++      await ffmpeg(args);
++      await fs.promises.rm(job.files.video, { force: true });
++      await fs.promises.rm(job.files.audio, { force: true });
++      job.size = (await fs.promises.stat(job.files.mp4)).size;
++      job.state = "done";
++      job.at = Date.now();
++      log(
++        `/export ${job.sn} ${job.id}: done, ${job.frames} frames ${job.firstMs}–${job.lastMs}` +
++          ` (asked ${job.startMs}–${job.endMs}), ${job.gaps.length} gaps, ${job.size} bytes`,
++      );
++    } catch (e) {
++      await write.settled().catch(() => {});
++      await fs.promises.rm(job.dir, { recursive: true, force: true }).catch(() => {});
++      job.state = e?.cancelled ? "cancelled" : "failed";
++      job.error = e?.cancelled ? null : String(e?.message ?? e);
++      job.at = Date.now();
++      log(`/export ${job.sn} ${job.id}: ${job.state}${job.error ? ` (${job.error})` : ""}`);
++    }
++  }
++
++  function exportStatus(id) {
++    if (!ID_RE.test(String(id))) return { status: 400, error: "bad export id" };
++    const j = jobs.get(id);
++    return j ? { status: 200, body: statusOf(j) } : { status: 404, error: "no such export" };
++  }
++
++  function exportFile(id) {
++    const r = exportStatus(id);
++    if (r.status !== 200) return r;
++    const j = jobs.get(id);
++    if (j.state !== "done") return { status: 409, error: `the export is ${j.state}` };
++    return { file: j.files.mp4, start: j.firstMs, end: j.lastMs };
++  }
++
++  function cancelExport(id) {
++    const r = exportStatus(id);
++    if (r.status !== 200) return r;
++    const j = jobs.get(id);
++    if (ACTIVE.has(j.state)) j.cancel.abort();
++    else if (j.state === "done") {
++      j.state = "cancelled";
++      void fs.promises.rm(j.dir, { recursive: true, force: true }).catch(() => {});
++    }
++    return { status: 200, body: statusOf(j) };
++  }
++
++  return { startExport, exportStatus, exportFile, cancelExport };
++}
+diff --git a/src/playback-stream.mjs b/src/playback-stream.mjs
+new file mode 100644
+index 0000000..9796e3b
+--- /dev/null
++++ b/src/playback-stream.mjs
+@@ -0,0 +1,556 @@
++// /hls/<sn>: the continuous recording of a standalone indoor camera as a growing HLS playlist, written while the
++// camera plays it, so playback can start from the first frames instead of a whole clip (continuous.mjs serves
++// those, /playback).
++//
++//   POST /hls/<sn>?start=<unix s>&speed=1|4   start a stream; answers once its first segment is written:
++//                                              {id, start (first frame, Unix ms), speed, target}
++//                                              404 unsupported, 409 busy, 503 not connected, 504 {reason: nothing}
++//                                              (no recording after that time) or {reason: no key code}
++//   GET  /hls/<sn>/<id>/index.m3u8              the playlist (EVENT: segments are only ever added)
++//   GET  /hls/<sn>/<id>/<n>.ts                  a segment (MPEG-TS, H.264 + AAC; see mpegts.mjs)
++//   POST /hls/<sn>/<id>/stop (or DELETE /hls/<sn>/<id>)   stop it and delete its files
++//
++// The camera sends about 3x faster than real time (speed 4: about 6x). The surplus is kept as segments ahead of the
++// viewer, at most `aheadMs` of footage: the camera playback then stops (6001 cmd 3) and starts again (cmd 0, from
++// the start of the segment it was writing) once the viewer is `resumeMs` from the end. Each run of the camera is a
++// "piece": it takes the bridge's DB lock (one global queue, shared with the doorbell's chime) for at most `pieceMs`,
++// so the lock is never held longer than one /playback clip. Pieces join without a seam: a piece ends by dropping
++// the segment it hadn't finished, and the next starts on that segment's keyframe (the camera starts at the keyframe
++// before the second asked for; frames before it are dropped).
++//
++// Timestamps: media time follows the camera's frame clock (64-bit Unix ms in each video header), divided by the
++// speed, so 4x is written as a stream that plays 4x by itself (Safari's HLS can't play faster than 2x). A jump in
++// the frame clock (a gap in the recording, more than `gapMs`) is closed up to one frame, so the media timeline has
++// no holes and no EXT-X-DISCONTINUITY is needed; every segment carries EXT-X-PROGRAM-DATE-TIME, the recording time
++// of its first frame, and a segment starts at every gap. The playlist starts at its beginning
++// (EXT-X-START:TIME-OFFSET=0), not at its live edge. Not PRECISE=YES: AVFoundation (Safari, iOS) ignores the whole
++// tag then unless the playlist also says EXT-X-INDEPENDENT-SEGMENTS, which a segment cut without a keyframe breaks
++// (measured with AVPlayer on macOS 26); offset 0 is a segment start anyway.
++//
++// Who's watching: the viewer's position is estimated as the newest segment it asked for, but never more than the
++// time since it first asked (a player that loads everything listed would otherwise keep the camera running). The
++// stream stops (camera playback ended, files deleted) on stop, when nothing has been asked for `viewerIdleMs`, after
++// `maxLifeMs`, and when another playback takes the camera (a later stream, clip or export claim that preempts it):
++// its playlist then ends (EXT-X-ENDLIST, with a "# eufy-ended: <reason>" comment line) and stays until its viewer
++// stops or leaves. Reasons: end (no recording after the last frame), preempted, idle, stopped, too long, error,
++// disconnected.
++//
++// One camera playback at a time per camera: a stream claims the camera's playback slot (ctx.playbackSlots) for its
++// whole life, preempting a clip, another stream or an export, and gives it back when it ends. Streams live in the
++// bridge's tmp dir (eufy-hls/<id>/), removed when they end and at start-up. No child processes.
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { randomBytes } from "node:crypto";
++import { createFrameDecoder, playRecording } from "./continuous.mjs";
++import { adtsFrames, createTsWriter } from "./mpegts.mjs";
++
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++const SN_RE = /^[A-Z0-9]{8,24}$/;
++const ID_RE = /^[a-f0-9]{16}$/;
++/** The first video PTS (90 kHz): 1.4 s, as ffmpeg starts, so the PCR before it stays positive. */
++export const PTS_BASE = 126_000;
++
++/** Stream timings; every one can be overridden with ctx.streamTimings (tests, and tuning after a live check). */
++export const STREAM_DEFAULTS = {
++  segmentMs: 1_000, // a segment ends at the first keyframe this long (media time) after its start
++  minTargetS: 2, // EXT-X-TARGETDURATION at least this; more when the camera's keyframes are further apart
++  firstSegments: 3, // segments written before the start answers: AVPlayer then starts at once (with 1 it waited ~1 s)
++  publishLeadMs: 10_000, // the playlist shows segments up to this far ahead of real time since the start
++  aheadMs: 60_000, // footage kept ahead of the viewer before the camera playback stops
++  resumeMs: 30_000, // the camera plays again once the viewer is this close to the end
++  pieceMs: 20_000, // one camera playback (one DB lock) at most this long
++  gapMs: 5_000, // a jump in the frame clock larger than this is a gap in the recording
++  keepBehindMs: 120_000, // segment files further than this behind the viewer are deleted
++  startMs: 50_000, // the start gives up after this (waiting for the lock and the first segment)
++  firstRequestMs: 30_000, // a stream nobody asked anything of in this long after the start stops
++  viewerIdleMs: 45_000, // a stream nobody asked anything of in this long stops
++  maxLifeMs: 3 * 3600_000,
++  maxStreams: 4, // streams kept (running or ended) at once; the oldest ended ones go first
++};
++
++/** ISO 8601 with milliseconds, as EXT-X-PROGRAM-DATE-TIME wants it. */
++const isoMs = (ms) => new Date(ms).toISOString();
++
++/**
++ * Cuts a camera's decoded frames into HLS segments as they arrive. Feeds `onSegment({ n, data, durMs, pdtMs,
++ * startMs, independent })` with each finished segment (data: the TS bytes; durMs and startMs media time, pdtMs the
++ * recording time of its first frame).
++ *
++ *   video({ body, ts, keyframe, fps }) / audio({ body })   frames as createFrameDecoder hands them on
++ *   endPiece()   the camera playback stopped: the unfinished segment is dropped, and the next piece starts on its
++ *                keyframe (resumeTs, Unix ms); frames before that are dropped
++ *   finish()     the recording ended: the unfinished segment is written as the last one
++ *   targetS      EXT-X-TARGETDURATION, fixed by the first segment (the camera's keyframe interval), else undefined
++ *   resumeTs     where the next piece starts (Unix ms), undefined before the first frame
++ *   accepted     frames taken since the last endPiece()
++ */
++export function createSegmenter({ speed = 1, audio = true, timings = {}, onSegment }) {
++  const t = { ...STREAM_DEFAULTS, ...timings };
++  const seg = {
++    targetS: undefined,
++    resumeTs: undefined,
++    accepted: 0,
++    hasAudio: undefined, // decided with the first segment (whether audio came with it)
++  };
++  let writer; // made once the first segment says whether there is audio
++  let n = 0;
++  let cur = null; // the segment being written: { startM, pdtMs, chunks, independent }
++  let lastTs;
++  let lastM;
++  let resumeM = 0;
++  let waitKey = false;
++  let audioNext; // media ms of the next audio frame
++  let firstFrames = []; // the first segment's frames, held until it ends (the PMT needs to know about audio)
++
++  const maxSegMs = () => (seg.targetS !== undefined ? seg.targetS * 1000 + 400 : 10_000);
++  const pts = (m) => PTS_BASE + Math.round(m * 90);
++
++  function open(m, ts, independent) {
++    cur = { startM: m, pdtMs: ts, chunks: [], independent };
++    if (writer) cur.chunks.push(writer.start());
++  }
++  function close(endM) {
++    if (!cur) return;
++    if (!writer) flushFirst();
++    const durMs = Math.max(1, endM - cur.startM);
++    if (seg.targetS === undefined) seg.targetS = Math.max(t.minTargetS, Math.ceil(durMs / 1000 - 0.001));
++    onSegment({
++      n: n++,
++      data: Buffer.concat(cur.chunks),
++      durMs,
++      pdtMs: cur.pdtMs,
++      startMs: cur.startM,
++      independent: cur.independent,
++    });
++    cur = null;
++  }
++  /** The first segment is written only when it ends: then it is known whether the stream has sound. */
++  function flushFirst() {
++    seg.hasAudio = audio && firstFrames.some((f) => f.kind === "audio");
++    writer = createTsWriter({ audio: seg.hasAudio });
++    cur.chunks = [writer.start()];
++    for (const f of firstFrames) cur.chunks.push(f.kind === "video" ? writer.video(f) : writer.audio(f));
++    firstFrames = null;
++  }
++  function put(kind, f) {
++    if (writer) cur.chunks.push(kind === "video" ? writer.video(f) : writer.audio(f));
++    else firstFrames.push({ kind, ...f });
++  }
++
++  seg.video = ({ body, ts, keyframe, fps }) => {
++    if (waitKey) {
++      // a new piece: from the keyframe the last one stopped at (the camera may start a keyframe earlier)
++      if (!keyframe || (seg.resumeTs !== undefined && ts < seg.resumeTs - 1)) return;
++      waitKey = false;
++    }
++    const frameMs = 1000 / (fps > 0 && fps <= 60 ? fps : 15);
++    let m;
++    let gap = false;
++    if (lastTs === undefined) m = resumeM;
++    else {
++      const dt = ts - lastTs;
++      gap = dt <= 0 || dt > t.gapMs;
++      m = lastM + (gap ? frameMs : dt / speed);
++    }
++    if (!cur) {
++      if (!keyframe) return;
++      open(m, ts, true);
++    } else if (keyframe && (gap || m - cur.startM >= t.segmentMs - frameMs / 2)) {
++      close(m);
++      open(m, ts, true);
++    } else if (m - cur.startM > maxSegMs()) {
++      close(m); // no keyframe in time: a segment that doesn't start with one (rare; the playlist stays valid)
++      open(m, ts, false);
++    }
++    seg.accepted++;
++    lastTs = ts;
++    lastM = m;
++    if (audioNext === undefined || Math.abs(audioNext - m) > 500) audioNext = undefined; // re-anchored at the next audio
++    put("video", { body, pts: pts(m), keyframe });
++  };
++  seg.audio = ({ body }) => {
++    if (!cur || waitKey || speed !== 1 || !audio) return;
++    if (seg.hasAudio === false) return;
++    const frames = adtsFrames(body);
++    if (!frames.length) return;
++    audioNext ??= lastM; // with the video frame it came after
++    put("audio", { body, pts: pts(audioNext) });
++    for (const f of frames) audioNext += (f.samples * 1000) / f.rate;
++  };
++  seg.endPiece = () => {
++    if (cur) {
++      seg.resumeTs = cur.pdtMs;
++      resumeM = cur.startM;
++      if (!writer) firstFrames = [];
++      cur = null;
++    } else if (lastTs !== undefined) {
++      seg.resumeTs = lastTs + 1;
++      resumeM = lastM;
++    }
++    lastTs = undefined;
++    audioNext = undefined;
++    waitKey = true;
++    seg.accepted = 0;
++  };
++  seg.finish = () => {
++    if (cur && lastM !== undefined) close(lastM + 1000 / 15 / speed);
++    cur = null;
++  };
++  return seg;
++}
++
++/** The playlist text for a stream's segments (see the top of this file). */
++export function playlistText({ segments, targetS, ended, reason, base = "" }) {
++  const lines = [
++    "#EXTM3U",
++    "#EXT-X-VERSION:3",
++    `#EXT-X-TARGETDURATION:${targetS}`,
++    "#EXT-X-MEDIA-SEQUENCE:0",
++    "#EXT-X-PLAYLIST-TYPE:EVENT",
++    "#EXT-X-START:TIME-OFFSET=0",
++  ];
++  for (const s of segments) {
++    lines.push(
++      `#EXT-X-PROGRAM-DATE-TIME:${isoMs(s.pdtMs)}`,
++      `#EXTINF:${(s.durMs / 1000).toFixed(3)},`,
++      `${base}${s.n}.ts`,
++    );
++  }
++  if (ended) lines.push(`# eufy-ended: ${reason ?? "end"}`, "#EXT-X-ENDLIST");
++  return lines.join("\n") + "\n";
++}
++
++export function createPlaybackStreams(ctx) {
++  const t = { ...STREAM_DEFAULTS, ...ctx.streamTimings };
++  const root = ctx.streamDir ?? path.join(os.tmpdir(), "eufy-hls");
++  const lock = (fn) => (ctx.withDbLock ? ctx.withDbLock(fn) : fn());
++  const log = (line) => ctx.eventLog?.(line);
++  const streams = new Map(); // id -> stream
++
++  // Streams of an earlier run are stale.
++  void fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
++
++  const ticker = setInterval(() => {
++    for (const st of streams.values()) checkViewer(st);
++  }, 1000);
++  ticker.unref?.();
++
++  /** How far (media ms) the viewer can have got: the newest segment it asked for, or the time since it first asked. */
++  function viewerAt(st) {
++    if (!st.firstAsk) return 0;
++    const asked = st.frontier >= 0 ? st.segments[st.frontier].startMs + st.segments[st.frontier].durMs : 0;
++    return Math.min(asked, Date.now() - st.firstAsk);
++  }
++  /**
++   * The segments the playlist shows: the first ones at once, then as real time passes plus `publishLeadMs`. The
++   * surplus waits in the bridge, so the playlist grows steadily while the camera is paused between pieces (AVPlayer
++   * logs "Playlist File unchanged for longer than 1.5 * target duration" otherwise) and a player that loads everything
++   * listed can't pull it all at once.
++   */
++  function shownSegments(st) {
++    const upTo = Date.now() - st.created + t.publishLeadMs;
++    let n = Math.min(st.segments.length, Math.max(t.firstSegments, 0));
++    while (n < st.segments.length && st.segments[n].startMs <= upTo) n++;
++    return n === st.segments.length ? st.segments : st.segments.slice(0, n);
++  }
++  const writtenMs = (st) => {
++    const s = st.segments.at(-1);
++    return s ? s.startMs + s.durMs : 0;
++  };
++  const aheadMs = (st) => writtenMs(st) - viewerAt(st);
++
++  function checkViewer(st) {
++    if (st.removed) return;
++    const now = Date.now();
++    const idle = st.lastAsk ? now - st.lastAsk > t.viewerIdleMs : now - st.created > t.firstRequestMs;
++    if (idle) return remove(st, "idle");
++    if (now - st.created > t.maxLifeMs) return remove(st, "too long");
++    if (!st.ended) wake(st);
++  }
++  function wake(st) {
++    const w = st.waiters;
++    st.waiters = [];
++    for (const r of w) r();
++  }
++  const changed = (st) => new Promise((r) => st.waiters.push(r));
++
++  /** The camera stops for good: the playlist ends, the slot is given back once the playback settled. */
++  function end(st, reason) {
++    if (st.ended) return;
++    st.ended = true;
++    st.reason = reason;
++    st.stop.abort();
++    log(`/hls ${st.sn} ${st.id}: ended (${reason}), ${st.segments.length} segments`);
++    wake(st);
++  }
++  /** Ended, and its files deleted. */
++  function remove(st, reason) {
++    end(st, reason);
++    if (st.removed) return;
++    st.removed = true;
++    streams.delete(st.id);
++    void st.done.then(() => fs.promises.rm(st.dir, { recursive: true, force: true })).catch(() => {});
++  }
++
++  function prune(st) {
++    const behind = viewerAt(st) - t.keepBehindMs;
++    for (const s of st.segments) {
++      if (s.startMs + s.durMs >= behind) break;
++      if (s.deleted) continue;
++      s.deleted = true;
++      void fs.promises.rm(s.file, { force: true }).catch(() => {});
++    }
++  }
++
++  /** Plays the camera piece by piece into the stream until it ends. */
++  async function run(st, cam, slot) {
++    const ct = ctx.continuousTimings ?? {}; // (read now: continuous.mjs is wired next to this module)
++    const signal = AbortSignal.any([slot.signal, st.stop.signal]);
++    // Another playback took the camera: the stream ends at once, also while it waits between pieces.
++    const onPreempt = () => end(st, "preempted");
++    if (slot.signal.aborted) onPreempt();
++    else slot.signal.addEventListener("abort", onPreempt, { once: true });
++    const seg = createSegmenter({
++      speed: st.speed,
++      timings: t,
++      onSegment: (s) => {
++        const file = path.join(st.dir, `${s.n}.ts`);
++        fs.writeFileSync(`${file}.tmp`, s.data);
++        fs.renameSync(`${file}.tmp`, file);
++        st.segments.push({ n: s.n, file, durMs: s.durMs, pdtMs: s.pdtMs, startMs: s.startMs, bytes: s.data.length });
++        st.bytes += s.data.length;
++        st.targetS = seg.targetS;
++        if (st.firstMs === undefined) {
++          st.firstMs = s.pdtMs;
++          log(
++            `/hls ${st.sn} ${st.id}: first segment ${s.durMs} ms after ${Date.now() - st.created} ms (target ${seg.targetS} s)`,
++          );
++        }
++        prune(st);
++        wake(st);
++      },
++    });
++    let first = true;
++    try {
++      while (!st.ended) {
++        // Room ahead of the viewer (the first piece doesn't wait).
++        while (!first && !st.ended && aheadMs(st) > t.resumeMs) await changed(st);
++        if (st.ended) break;
++        const session = ctx.continuousSession?.(cam);
++        if (!session) {
++          if (first) st.failure = { status: 503, error: "the camera is not connected" };
++          end(st, "disconnected");
++          break;
++        }
++        const before = st.segments.length;
++        const begin = first ? st.start : Math.floor(seg.resumeTs / 1000);
++        const dec = createFrameDecoder({ sn: st.sn, p2pDid: cam.p2pDid, onVideo: seg.video, onAudio: seg.audio });
++        const sink = {
++          setCode: (c) => dec.setCode(c),
++          push: (f) => dec.push(f),
++          get done() {
++            return st.ended || aheadMs(st) >= t.aheadMs;
++          },
++          result: () => (seg.accepted > 0 ? { accepted: seg.accepted } : undefined),
++        };
++        const rec = await lock(() => {
++          if (signal.aborted) return { status: 409, cancelled: true };
++          return playRecording(session, {
++            sn: st.sn,
++            accountId: cam.accountId,
++            p2pDid: cam.p2pDid,
++            begin,
++            speed: st.speed,
++            channel: cam.channel,
++            idleMs: ct.idleMs ?? 10_000,
++            fallbackMs: ct.fallbackMs ?? 5_000,
++            settleQuietMs: ct.settleQuietMs ?? 300,
++            settleMaxMs: ct.settleMaxMs ?? 2_000,
++            deadline: Date.now() + Math.min(t.pieceMs, (ct.hardMs ?? 45_000) - (ct.settleMaxMs ?? 2_000)),
++            signal,
++            sink,
++            log: (line) => log(`/hls ${st.sn} ${st.id}: ${line}`),
++          });
++        });
++        const wrote = st.segments.length - before;
++        if (rec.cancelled) {
++          end(st, st.ended ? st.reason : "preempted");
++          break;
++        }
++        if (first && !wrote && !rec.accepted) {
++          // Nothing usable from the start: no recording then, or nothing that decrypts.
++          const nothing = rec.status === 504 && /no recording/.test(rec.error ?? "");
++          st.failure = {
++            status: rec.status ?? 502,
++            error: rec.error ?? "the camera sent nothing",
++            reason: nothing ? "nothing" : "no key code",
++          };
++          if (rec.status === 502) st.failure.reason = "undecryptable";
++          end(st, nothing ? "end" : "error");
++          break;
++        }
++        if (rec.ended === "stream went quiet" || !wrote) {
++          // The camera ran out of recording (or a piece added nothing): what came is the end of the stream.
++          seg.finish();
++          end(st, rec.status && !rec.accepted ? "error" : "end");
++          break;
++        }
++        seg.endPiece();
++        first = false;
++      }
++    } catch (e) {
++      log(`/hls ${st.sn} ${st.id}: failed: ${e?.message ?? e}`);
++      st.failure ??= { status: 502, error: "the stream failed" };
++      end(st, "error");
++    } finally {
++      slot.signal.removeEventListener("abort", onPreempt);
++      slot.release(); // after playRecording answered: the stop was sent and the camera settled
++      wake(st);
++    }
++  }
++
++  /** Start a stream: `{ status: 200, body }` once its first segments are written, or `{ status, error, reason? }`. */
++  async function startPlaybackStream(sn, { start: startRaw, speed: speedRaw } = {}) {
++    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
++    const start = Number(startRaw);
++    const speed = speedRaw == null || speedRaw === "" ? 1 : Number(speedRaw);
++    if (startRaw == null || !Number.isInteger(start) || start <= 0)
++      return { status: 400, error: "start must be Unix seconds" };
++    if (speed !== 1 && speed !== 4) return { status: 400, error: "speed must be 1 or 4" };
++    const cam = (await ctx.continuousCamera?.(sn)) ?? { status: 404, error: "unsupported" };
++    if (!cam.dev) return cam;
++    if (ctx.downloadRunning?.(cam.stationSn))
++      return { status: 409, error: "an event download is running on this camera" };
++    if (!ctx.continuousSession?.(cam)) return { status: 503, error: "the camera is not connected" };
++    const id = randomBytes(8).toString("hex");
++    // The camera's playback slot. Policy: a stream takes it from a clip, another stream or an export, never from an
++    // event download (that can't be stopped halfway).
++    const slots = ctx.playbackSlots;
++    const slot = slots
++      ? await slots.claim(cam.stationSn, { kind: "stream", key: id, preempt: (h) => h.kind !== "download" })
++      : { signal: new AbortController().signal, release() {} };
++    if (slot.superseded) return { status: 409, error: "replaced by a newer playback", cancelled: true };
++    if (slot.busy) return { status: 409, error: `another playback is running on this camera (${slot.busy.kind})` };
++    // Room for this one: the oldest ended streams go first.
++    const others = [...streams.values()].sort((a, b) => Number(b.ended) - Number(a.ended) || a.created - b.created);
++    while (others.length >= t.maxStreams) remove(others.shift(), "too many");
++    const st = {
++      id,
++      sn,
++      stationSn: cam.stationSn,
++      start,
++      speed,
++      dir: path.join(root, id),
++      created: Date.now(),
++      segments: [],
++      bytes: 0,
++      frontier: -1,
++      firstAsk: 0,
++      lastAsk: 0,
++      targetS: undefined,
++      firstMs: undefined,
++      ended: false,
++      removed: false,
++      reason: undefined,
++      failure: undefined,
++      stop: new AbortController(),
++      waiters: [],
++    };
++    try {
++      await fs.promises.mkdir(st.dir, { recursive: true });
++    } catch (e) {
++      slot.release();
++      return { status: 500, error: `couldn't make the stream folder: ${e?.message ?? e}` };
++    }
++    streams.set(id, st);
++    log(`/hls ${sn} ${id}: start ${start} speed ${speed}`);
++    st.done = run(st, cam, slot);
++    let timer;
++    let timedOut = false;
++    const giveUp = new Promise((r) => (timer = setTimeout(r, t.startMs))).then(() => (timedOut = true));
++    while (!st.ended && st.segments.length < t.firstSegments && !timedOut) await Promise.race([changed(st), giveUp]);
++    clearTimeout(timer);
++    if (st.segments.length && (st.segments.length >= t.firstSegments || st.ended))
++      return { status: 200, body: { id, start: st.firstMs, speed, target: st.targetS } };
++    const failure = st.failure ?? { status: 504, error: "the camera sent nothing in time" };
++    remove(st, st.reason ?? "error");
++    log(`/hls ${sn} ${id} → ${failure.status} ${failure.error}`);
++    return failure;
++  }
++
++  /**
++   * The stream `id` of camera `sn`. `watching` (a segment asked for, or a stop) counts as its viewer being there; a
++   * playlist reload doesn't, since players reload a live playlist while paused, and a paused player must not keep the
++   * camera from everyone else. A paused stream so ends "idle" after viewerIdleMs, and the panel starts a new one from
++   * its clock when playback resumes.
++   */
++  function streamFor(sn, id, watching = false) {
++    const st = ID_RE.test(String(id)) ? streams.get(id) : undefined;
++    if (!st || st.sn !== sn) return undefined;
++    const now = Date.now();
++    st.firstAsk ||= now;
++    if (watching || !st.lastAsk) st.lastAsk = now;
++    return st;
++  }
++
++  function stopPlaybackStream(sn, id) {
++    const st = streamFor(sn, id, true);
++    if (!st) return { status: 404, error: "no such stream" };
++    remove(st, "stopped");
++    return { status: 200, body: { stopped: id, segments: st.segments.length } };
++  }
++
++  /**
++   * The /hls/<sn>/... routes: `{ status, body }` (JSON), `{ status: 200, text, type }`, `{ status: 200, file,
++   * type }`, or `{ status, error }`.
++   */
++  async function playbackStreamRequest(method, url) {
++    const [, , sn, id, name, extra] = url.pathname.split("/");
++    if (!id) {
++      if (method !== "POST") return { status: 405, error: "POST to start a stream" };
++      return startPlaybackStream(sn, { start: url.searchParams.get("start"), speed: url.searchParams.get("speed") });
++    }
++    if (extra !== undefined) return { status: 404, error: "no such stream" };
++    if ((method === "POST" && name === "stop") || (method === "DELETE" && !name)) return stopPlaybackStream(sn, id);
++    if (method !== "GET" && method !== "HEAD") return { status: 405, error: "GET" };
++    const st = streamFor(sn, id, name !== "index.m3u8");
++    if (!st) return { status: 404, error: "no such stream" };
++    if (name === "index.m3u8") {
++      const shown = shownSegments(st);
++      return {
++        status: 200,
++        type: "application/vnd.apple.mpegurl",
++        text: playlistText({
++          segments: shown,
++          targetS: st.targetS ?? t.minTargetS,
++          ended: st.ended && shown.length === st.segments.length,
++          reason: st.reason,
++        }),
++      };
++    }
++    const m = /^(\d{1,7})\.ts$/.exec(name ?? "");
++    const s = m && st.segments[Number(m[1])];
++    if (!s) return { status: 404, error: "no such segment" };
++    if (s.deleted) return { status: 410, error: "that segment is gone" };
++    if (s.n > st.frontier) st.frontier = s.n;
++    prune(st);
++    if (!st.ended && aheadMs(st) <= t.resumeMs) wake(st);
++    return { status: 200, type: "video/mp2t", file: s.file };
++  }
++
++  /** Stop every stream (bridge shutdown): each camera playback gets its stop. */
++  async function stopPlaybackStreams() {
++    const all = [...streams.values()];
++    for (const st of all) remove(st, "stopped");
++    await Promise.race([Promise.allSettled(all.map((st) => st.done)), sleep(3000)]);
++  }
++
++  return {
++    startPlaybackStream,
++    stopPlaybackStream,
++    playbackStreamRequest,
++    stopPlaybackStreams,
++    playbackStreams: streams,
++  };
++}
 diff --git a/src/ptz-direct.mjs b/src/ptz-direct.mjs
 new file mode 100644
 index 0000000..9b10c40
@@ -968,10 +2537,10 @@ index 0000000..9b10c40
 +}
 diff --git a/src/station-events.mjs b/src/station-events.mjs
 new file mode 100644
-index 0000000..e54c572
+index 0000000..d3fd1b5
 --- /dev/null
 +++ b/src/station-events.mjs
-@@ -0,0 +1,639 @@
+@@ -0,0 +1,656 @@
 +// /events/<sn>, /event-thumb/<sn>/<recordId> and /event-video/<sn>/<recordId>: a camera's recorded events, each
 +// event's picture and its video. The list and pictures are read from
 +// the station's own database over P2P, the way the eufy app lists them. `history_record_info` is queried with
@@ -1552,6 +3121,20 @@ index 0000000..e54c572
 +    }
 +  }
 +
++  /** The station's playback slot for an event download, once whatever held it has stopped and settled. */
++  async function claimForDownload(stationSn, key) {
++    const slots = ctx.playbackSlots;
++    if (!slots) {
++      await ctx.playbackFor?.(stationSn);
++      return { release() {} };
++    }
++    for (;;) {
++      const slot = await slots.claim(stationSn, { kind: "download", key, preempt: true });
++      if (!slot.busy && !slot.superseded) return slot;
++      await slots.idle(stationSn); // a newer claim came first: it goes, then this one tries again
++    }
++  }
++
 +  /** One event's video as an mp4 file path (built once, then cached), or `{ status, error }`. */
 +  async function eventVideo(sn, id) {
 +    if (!SN_RE.test(String(sn)) || !ID_RE.test(String(id))) return { status: 400, error: "bad request" };
@@ -1574,13 +3157,16 @@ index 0000000..e54c572
 +          if (!st.session) return st;
 +          const previous = downloads.get(st.stationSn) ?? Promise.resolve();
 +          const download = async () => {
-+            // A continuous playback on this camera streams on the same media channel: let it finish first.
-+            await ctx.playbackFor?.(st.stationSn);
++            // A continuous playback on this camera streams on the same media channel. The download takes the camera's
++            // playback slot: a clip or stream on it is stopped (the viewer asked for this download), an export pauses
++            // and resumes afterwards, and none of them can start while it runs.
++            const slot = await claimForDownload(st.stationSn, `${sn}/${id}`);
 +            downloading.add(st.stationSn);
 +            try {
 +              return await downloadRecording(st, filePath);
 +            } finally {
 +              downloading.delete(st.stationSn);
++              slot.release();
 +            }
 +          };
 +          const run = previous.then(download, download);

@@ -1,0 +1,1615 @@
+From 40af5ef8c7d2b1698ba704fddd7bee4de4f4770d Mon Sep 17 00:00:00 2001
+From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:38:46 +0100
+Subject: [PATCH 9/9] Continuous recording as a growing HLS playlist that plays
+ from its first frames
+
+/hls/<sn> (playback-stream.mjs): POST ?start&speed starts a stream and answers once
+its first segments are written (about a second after the camera starts) with the
+first frame's time; GET <id>/index.m3u8 is an EVENT playlist that starts at its
+beginning (EXT-X-START:TIME-OFFSET=0) with EXT-X-PROGRAM-DATE-TIME on every segment;
+GET <id>/<n>.ts the segments; POST <id>/stop ends it.
+
+The segments are MPEG-TS written in the bridge (mpegts.mjs: PAT/PMT, PES with PTS,
+PCR, AUD), no ffmpeg: media time follows the camera's own frame clock, divided by
+the speed (4x is written as a stream that plays 4x), with gaps in the recording
+closed up and the dates carrying the real time. A segment ends at the first
+keyframe a second in; the target duration comes from the first one.
+
+The camera sends about 3x real time. The surplus stays in the bridge, at most a
+minute ahead of the viewer (the newest segment it asked for, bounded by the time
+since it first asked); the playlist shows segments at real time plus a lead, so it
+keeps growing while the camera is paused. The camera plays in pieces of at most
+20 s, each under its own DB lock; a piece drops the segment it hadn't finished and
+the next starts on that segment's keyframe, so pieces join without a seam.
+
+A stream claims the camera's playback slot for its life, preempting a clip, another
+stream or an export, and ends (stop sent, slot given back, files deleted) on stop,
+when nobody asks for 45 s, after 3 hours, or when preempted (its playlist then ends
+with the reason). Streams live in the tmp dir, cleaned at start-up and shutdown.
+---
+ server.mjs                           |   4 +
+ src/http-routes.mjs                  |  19 +
+ src/mpegts.mjs                       | 196 +++++++++
+ src/playback-stream.mjs              | 544 +++++++++++++++++++++++
+ test/playback-stream-ffmpeg.test.mjs | 118 +++++
+ test/playback-stream.test.mjs        | 625 +++++++++++++++++++++++++++
+ 6 files changed, 1506 insertions(+)
+ create mode 100644 src/mpegts.mjs
+ create mode 100644 src/playback-stream.mjs
+ create mode 100644 test/playback-stream-ffmpeg.test.mjs
+ create mode 100644 test/playback-stream.test.mjs
+
+diff --git a/server.mjs b/server.mjs
+index 7326be9..35ed484 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -7,6 +7,7 @@
+ //   HTTP  :PORT/clip/<sn>      the latest detection's recording, as an mp4 (HomeBase 2)
+ //   HTTP  :PORT/recordings/<sn>          a camera's recordings today (HomeBase 3)
+ //   HTTP  :PORT/recording/<sn>/<name>    one stored recording, as an mp4
++//   HTTP  :PORT/hls/<sn>/...             the continuous recording as a growing HLS playlist (indoor camera)
+ //   HTTP  :PORT/healthz        liveness + auth state + which cameras are streaming
+ //
+ // This file is just the WIRING. Each concern lives in src/: config, the SDK client, the shared runtime
+@@ -37,6 +38,7 @@ import { createRecordings } from "./src/recordings.mjs";
+ import { createStationEvents } from "./src/station-events.mjs";
+ import { createContinuous } from "./src/continuous.mjs";
+ import { createExports } from "./src/playback-export.mjs";
++import { createPlaybackStreams } from "./src/playback-stream.mjs";
+ import { createRecordingArchive } from "./src/recording-archive.mjs";
+ import { createHttpHandler } from "./src/http-routes.mjs";
+ import { createWsServer } from "./src/ws-server.mjs";
+@@ -90,6 +92,7 @@ Object.assign(
+   createStationEvents(ctx),
+   createContinuous(ctx),
+   createExports(ctx),
++  createPlaybackStreams(ctx),
+   createRecordingArchive(ctx),
+ );
+ 
+@@ -154,6 +157,7 @@ async function shutdown() {
+   clearTimeout(timers.recordingsMidnight);
+   timers.recordings = timers.recordingsMidnight = null; // a sweep still finishing plans no further read
+   flags.go2rtcProc?.kill();
++  await ctx.stopPlaybackStreams?.(); // each camera playback gets its stop
+   await closeStreamClients();
+   await ctx.stopSolix?.();
+   await eufy.disconnect?.();
+diff --git a/src/http-routes.mjs b/src/http-routes.mjs
+index ba2ec66..5ba06e1 100644
+--- a/src/http-routes.mjs
++++ b/src/http-routes.mjs
+@@ -572,6 +572,25 @@ export function createHttpHandler(ctx) {
+       }
+       return json(res, 405, { error: "method not allowed" });
+     }
++    // The continuous recording as a growing HLS playlist that plays from its first segments (playback-stream.mjs).
++    if (kind === "hls" && sn) {
++      const r = (await ctx.playbackStreamRequest?.(req.method, url)) ?? { status: 404, error: "unsupported" };
++      if (r.file)
++        return serveFileRange(req, res, r.file, { "content-type": r.type, "cache-control": "private, max-age=3600" });
++      if (r.text !== undefined) {
++        res.writeHead(200, {
++          "content-type": r.type,
++          "content-length": Buffer.byteLength(r.text),
++          "cache-control": "no-cache",
++        });
++        return res.end(r.text);
++      }
++      return json(
++        res,
++        r.status,
++        r.status === 200 ? r.body : { error: r.error, ...(r.reason ? { reason: r.reason } : {}) },
++      );
++    }
+     if (kind === "recording-status" && sn) {
+       const r = (await ctx.recordingStatus?.(sn)) ?? { status: 404, error: "unsupported" };
+       return json(res, r.status, r.status === 200 ? r.body : { error: r.error });
+diff --git a/src/mpegts.mjs b/src/mpegts.mjs
+new file mode 100644
+index 0000000..3d06fef
+--- /dev/null
++++ b/src/mpegts.mjs
+@@ -0,0 +1,196 @@
++// A minimal MPEG-TS writer for HLS segments: H.264 (Annex-B) video and ADTS AAC audio, with the timestamps the
++// caller gives. Used by playback-stream.mjs, which writes the continuous recording as HLS while the camera plays it:
++// each segment starts with a PAT and a PMT, video PES packets carry a PCR in their first TS packet and the random
++// access flag on keyframes, and every access unit starts with an access unit delimiter (as ffmpeg's mpegts muxer
++// writes it, and as Apple's HLS authoring spec expects). No ffmpeg: the frame times come from the camera's own clock,
++// which a raw elementary stream piped into ffmpeg would lose.
++//
++// Layout: PMT on PID 0x1000, video (stream type 0x1B) on 0x100, which also carries the PCR, audio (0x0F, ADTS AAC)
++// on 0x101. Timestamps are 90 kHz; PTS only (the camera's H.264 has no B-frames, so DTS = PTS).
++
++const PACKET = 188;
++const PID_PAT = 0x0000;
++const PID_PMT = 0x1000;
++export const PID_VIDEO = 0x100;
++export const PID_AUDIO = 0x101;
++const AUD = Buffer.from([0, 0, 0, 1, 0x09, 0xf0]); // access unit delimiter: any slice type
++/** The PCR runs this far (90 kHz) behind the video's PTS, as a decoder buffer. */
++const PCR_LEAD = 9000;
++
++const CRC_TABLE = (() => {
++  const t = new Uint32Array(256);
++  for (let i = 0; i < 256; i++) {
++    let c = i << 24;
++    for (let k = 0; k < 8; k++) c = c & 0x80000000 ? (c << 1) ^ 0x04c11db7 : c << 1;
++    t[i] = c >>> 0;
++  }
++  return t;
++})();
++
++/** MPEG-2 CRC-32 (polynomial 0x04C11DB7, initial 0xFFFFFFFF, not reflected), as PSI sections end with. */
++export function crc32mpeg(buf) {
++  let crc = 0xffffffff;
++  for (const b of buf) crc = ((crc << 8) ^ CRC_TABLE[((crc >>> 24) ^ b) & 0xff]) >>> 0;
++  return crc >>> 0;
++}
++
++/** A 33-bit 90 kHz timestamp as the 5 PES bytes, with the 4-bit `prefix` (2: PTS only, 3: PTS then DTS, 1: DTS). */
++function timestamp(prefix, ts) {
++  const t = ((ts % 2 ** 33) + 2 ** 33) % 2 ** 33;
++  const hi = Math.floor(t / 2 ** 30) & 0x07;
++  const mid = Math.floor(t / 2 ** 15) & 0x7fff;
++  const lo = t & 0x7fff;
++  return Buffer.from([
++    (prefix << 4) | (hi << 1) | 1,
++    mid >> 7,
++    ((mid & 0x7f) << 1) | 1,
++    lo >> 7,
++    ((lo & 0x7f) << 1) | 1,
++  ]);
++}
++
++/** A PCR (33-bit 90 kHz base, extension 0) as its 6 adaptation-field bytes. */
++function pcrBytes(base) {
++  const b = ((base % 2 ** 33) + 2 ** 33) % 2 ** 33;
++  const top = Math.floor(b / 2); // the upper 32 bits
++  return Buffer.from([
++    (top >>> 24) & 0xff,
++    (top >>> 16) & 0xff,
++    (top >>> 8) & 0xff,
++    top & 0xff,
++    ((b & 1) << 7) | 0x7e,
++    0,
++  ]);
++}
++
++/** One PSI section (PAT or PMT) in a TS packet: pointer field, the section with its CRC, 0xFF padding. */
++function psiPacket(pid, cc, section) {
++  const crc = Buffer.alloc(4);
++  crc.writeUInt32BE(crc32mpeg(section));
++  const pkt = Buffer.alloc(PACKET, 0xff);
++  pkt[0] = 0x47;
++  pkt[1] = 0x40 | (pid >> 8); // payload unit start
++  pkt[2] = pid & 0xff;
++  pkt[3] = 0x10 | (cc & 0x0f); // payload only
++  pkt[4] = 0; // pointer field
++  section.copy(pkt, 5);
++  crc.copy(pkt, 5 + section.length);
++  return pkt;
++}
++
++function patSection() {
++  // table 0, section length 13, transport stream 1, version 0 current, section 0 of 0, program 1 → PMT PID
++  return Buffer.from([0x00, 0xb0, 13, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe0 | (PID_PMT >> 8), PID_PMT & 0xff]);
++}
++
++function pmtSection(audio) {
++  const streams = [[0x1b, PID_VIDEO], ...(audio ? [[0x0f, PID_AUDIO]] : [])];
++  const length = 13 + streams.length * 5; // after the length field: 9 header bytes, the streams, the CRC
++  const s = [0x02, 0xb0 | (length >> 8), length & 0xff, 0x00, 0x01, 0xc1, 0x00, 0x00];
++  s.push(0xe0 | (PID_VIDEO >> 8), PID_VIDEO & 0xff, 0xf0, 0x00); // PCR PID, no program info
++  for (const [type, pid] of streams) s.push(type, 0xe0 | (pid >> 8), pid & 0xff, 0xf0, 0x00);
++  return Buffer.from(s);
++}
++
++/** An adaptation field of exactly `size` bytes (size >= 1): flags, an optional PCR, then stuffing. */
++function adaptation(size, { pcr, randomAccess } = {}) {
++  const af = Buffer.alloc(size, 0xff);
++  af[0] = size - 1;
++  if (size >= 2) {
++    af[1] = (randomAccess ? 0x40 : 0) | (pcr !== undefined ? 0x10 : 0);
++    if (pcr !== undefined) pcrBytes(pcr).copy(af, 2);
++  }
++  return af;
++}
++
++/** Whether Annex-B `body` starts with an access unit delimiter (NAL type 9). */
++function startsWithAud(body) {
++  const off = body[2] === 1 ? 3 : 4;
++  return body.length > off && (body[off] & 0x1f) === 9;
++}
++
++/** The sample rates of the ADTS sampling-frequency index. */
++const ADTS_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
++
++/**
++ * The ADTS frames in `buf`: `[{ offset, length, samples, rate }]`, stopping at the first byte that isn't a frame. A
++ * camera audio packet usually holds one.
++ */
++export function adtsFrames(buf) {
++  const out = [];
++  let off = 0;
++  while (off + 7 <= buf.length && buf[off] === 0xff && (buf[off + 1] & 0xf0) === 0xf0) {
++    const length = ((buf[off + 3] & 0x03) << 11) | (buf[off + 4] << 3) | (buf[off + 5] >> 5);
++    const rate = ADTS_RATES[(buf[off + 2] >> 2) & 0x0f];
++    if (length < 7 || off + length > buf.length || !rate) break;
++    out.push({ offset: off, length, samples: 1024 * ((buf[off + 6] & 0x03) + 1), rate });
++    off += length;
++  }
++  return out;
++}
++
++/**
++ * A TS writer with its own continuity counters (kept across segments, as one stream).
++ *
++ *   start(): the PAT and PMT that open a segment
++ *   video({ body, pts, keyframe }): one access unit (Annex-B), PTS in 90 kHz, as TS packets
++ *   audio({ body, pts }): ADTS frame(s), as TS packets
++ *
++ * `audio: false` leaves the audio stream out of the PMT (a stream without sound must not announce one, or a player
++ * waits for it).
++ */
++export function createTsWriter({ audio = true } = {}) {
++  const cc = new Map();
++  const next = (pid) => {
++    const c = cc.get(pid) ?? 0;
++    cc.set(pid, (c + 1) & 0x0f);
++    return c;
++  };
++  /** A PES packet's bytes split into TS packets on `pid`; the first carries the adaptation field `first`. */
++  function packetize(pid, pes, first = {}) {
++    const wantsAf = first.pcr !== undefined || first.randomAccess;
++    const out = [];
++    let off = 0;
++    let isFirst = true;
++    while (off < pes.length) {
++      const minAf = isFirst && wantsAf ? (first.pcr !== undefined ? 8 : 2) : 0;
++      const payload = Math.min(pes.length - off, 184 - minAf);
++      const afSize = 184 - payload; // stuffing goes in the adaptation field
++      const pkt = Buffer.alloc(PACKET);
++      pkt[0] = 0x47;
++      pkt[1] = (isFirst ? 0x40 : 0) | (pid >> 8);
++      pkt[2] = pid & 0xff;
++      pkt[3] = (afSize ? 0x30 : 0x10) | next(pid);
++      if (afSize) adaptation(afSize, isFirst ? first : {}).copy(pkt, 4);
++      pes.copy(pkt, 4 + afSize, off, off + payload);
++      out.push(pkt);
++      off += payload;
++      isFirst = false;
++    }
++    return Buffer.concat(out);
++  }
++  return {
++    start() {
++      return Buffer.concat([
++        psiPacket(PID_PAT, next(PID_PAT), patSection()),
++        psiPacket(PID_PMT, next(PID_PMT), pmtSection(audio)),
++      ]);
++    },
++    video({ body, pts, keyframe }) {
++      const data = startsWithAud(body) ? body : Buffer.concat([AUD, body]);
++      // stream 0xE0, length 0 (unbounded, allowed for video), data alignment, PTS only
++      const header = Buffer.concat([Buffer.from([0, 0, 1, 0xe0, 0, 0, 0x84, 0x80, 5]), timestamp(2, pts)]);
++      return packetize(PID_VIDEO, Buffer.concat([header, data]), { pcr: pts - PCR_LEAD, randomAccess: keyframe });
++    },
++    audio({ body, pts }) {
++      if (!audio) return Buffer.alloc(0);
++      const length = 3 + 5 + body.length; // the bytes after the length field
++      if (length > 0xffff) return Buffer.alloc(0);
++      const header = Buffer.concat([
++        Buffer.from([0, 0, 1, 0xc0, length >> 8, length & 0xff, 0x84, 0x80, 5]),
++        timestamp(2, pts),
++      ]);
++      return packetize(PID_AUDIO, Buffer.concat([header, body]));
++    },
++  };
++}
+diff --git a/src/playback-stream.mjs b/src/playback-stream.mjs
+new file mode 100644
+index 0000000..c345c5e
+--- /dev/null
++++ b/src/playback-stream.mjs
+@@ -0,0 +1,544 @@
++// /hls/<sn>: the continuous recording of a standalone indoor camera as a growing HLS playlist, written while the
++// camera plays it, so playback can start from the first frames instead of a whole clip (continuous.mjs serves
++// those, /playback).
++//
++//   POST /hls/<sn>?start=<unix s>&speed=1|4   start a stream; answers once its first segment is written:
++//                                              {id, start (first frame, Unix ms), speed, target}
++//                                              404 unsupported, 409 busy, 503 not connected, 504 {reason: nothing}
++//                                              (no recording after that time) or {reason: no key code}
++//   GET  /hls/<sn>/<id>/index.m3u8              the playlist (EVENT: segments are only ever added)
++//   GET  /hls/<sn>/<id>/<n>.ts                  a segment (MPEG-TS, H.264 + AAC; see mpegts.mjs)
++//   POST /hls/<sn>/<id>/stop (or DELETE /hls/<sn>/<id>)   stop it and delete its files
++//
++// The camera sends about 3x faster than real time (speed 4: about 6x). The surplus is kept as segments ahead of the
++// viewer, at most `aheadMs` of footage: the camera playback then stops (6001 cmd 3) and starts again (cmd 0, from
++// the start of the segment it was writing) once the viewer is `resumeMs` from the end. Each run of the camera is a
++// "piece": it takes the bridge's DB lock (one global queue, shared with the doorbell's chime) for at most `pieceMs`,
++// so the lock is never held longer than one /playback clip. Pieces join without a seam: a piece ends by dropping
++// the segment it hadn't finished, and the next starts on that segment's keyframe (the camera starts at the keyframe
++// before the second asked for; frames before it are dropped).
++//
++// Timestamps: media time follows the camera's frame clock (64-bit Unix ms in each video header), divided by the
++// speed, so 4x is written as a stream that plays 4x by itself (Safari's HLS can't play faster than 2x). A jump in
++// the frame clock (a gap in the recording, more than `gapMs`) is closed up to one frame, so the media timeline has
++// no holes and no EXT-X-DISCONTINUITY is needed; every segment carries EXT-X-PROGRAM-DATE-TIME, the recording time
++// of its first frame, and a segment starts at every gap. The playlist starts at its beginning
++// (EXT-X-START:TIME-OFFSET=0), not at its live edge. Not PRECISE=YES: AVFoundation (Safari, iOS) ignores the whole
++// tag then unless the playlist also says EXT-X-INDEPENDENT-SEGMENTS, which a segment cut without a keyframe breaks
++// (measured with AVPlayer on macOS 26); offset 0 is a segment start anyway.
++//
++// Who's watching: the viewer's position is estimated as the newest segment it asked for, but never more than the
++// time since it first asked (a player that loads everything listed would otherwise keep the camera running). The
++// stream stops (camera playback ended, files deleted) on stop, when nothing has been asked for `viewerIdleMs`, after
++// `maxLifeMs`, and when another playback takes the camera (a later stream, clip or export claim that preempts it):
++// its playlist then ends (EXT-X-ENDLIST, with a "# eufy-ended: <reason>" comment line) and stays until its viewer
++// stops or leaves. Reasons: end (no recording after the last frame), preempted, idle, stopped, too long, error,
++// disconnected.
++//
++// One camera playback at a time per camera: a stream claims the camera's playback slot (ctx.playbackSlots) for its
++// whole life, preempting a clip, another stream or an export, and gives it back when it ends. Streams live in the
++// bridge's tmp dir (eufy-hls/<id>/), removed when they end and at start-up. No child processes.
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { randomBytes } from "node:crypto";
++import { createFrameDecoder, playRecording } from "./continuous.mjs";
++import { adtsFrames, createTsWriter } from "./mpegts.mjs";
++
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++const SN_RE = /^[A-Z0-9]{8,24}$/;
++const ID_RE = /^[a-f0-9]{16}$/;
++/** The first video PTS (90 kHz): 1.4 s, as ffmpeg starts, so the PCR before it stays positive. */
++export const PTS_BASE = 126_000;
++
++/** Stream timings; every one can be overridden with ctx.streamTimings (tests, and tuning after a live check). */
++export const STREAM_DEFAULTS = {
++  segmentMs: 1_000, // a segment ends at the first keyframe this long (media time) after its start
++  minTargetS: 2, // EXT-X-TARGETDURATION at least this; more when the camera's keyframes are further apart
++  firstSegments: 3, // segments written before the start answers: AVPlayer then starts at once (with 1 it waited ~1 s)
++  publishLeadMs: 10_000, // the playlist shows segments up to this far ahead of real time since the start
++  aheadMs: 60_000, // footage kept ahead of the viewer before the camera playback stops
++  resumeMs: 30_000, // the camera plays again once the viewer is this close to the end
++  pieceMs: 20_000, // one camera playback (one DB lock) at most this long
++  gapMs: 5_000, // a jump in the frame clock larger than this is a gap in the recording
++  keepBehindMs: 120_000, // segment files further than this behind the viewer are deleted
++  startMs: 50_000, // the start gives up after this (waiting for the lock and the first segment)
++  firstRequestMs: 30_000, // a stream nobody asked anything of in this long after the start stops
++  viewerIdleMs: 45_000, // a stream nobody asked anything of in this long stops
++  maxLifeMs: 3 * 3600_000,
++  maxStreams: 4, // streams kept (running or ended) at once; the oldest ended ones go first
++};
++
++/** ISO 8601 with milliseconds, as EXT-X-PROGRAM-DATE-TIME wants it. */
++const isoMs = (ms) => new Date(ms).toISOString();
++
++/**
++ * Cuts a camera's decoded frames into HLS segments as they arrive. Feeds `onSegment({ n, data, durMs, pdtMs,
++ * startMs, independent })` with each finished segment (data: the TS bytes; durMs and startMs media time, pdtMs the
++ * recording time of its first frame).
++ *
++ *   video({ body, ts, keyframe, fps }) / audio({ body })   frames as createFrameDecoder hands them on
++ *   endPiece()   the camera playback stopped: the unfinished segment is dropped, and the next piece starts on its
++ *                keyframe (resumeTs, Unix ms); frames before that are dropped
++ *   finish()     the recording ended: the unfinished segment is written as the last one
++ *   targetS      EXT-X-TARGETDURATION, fixed by the first segment (the camera's keyframe interval), else undefined
++ *   resumeTs     where the next piece starts (Unix ms), undefined before the first frame
++ *   accepted     frames taken since the last endPiece()
++ */
++export function createSegmenter({ speed = 1, audio = true, timings = {}, onSegment }) {
++  const t = { ...STREAM_DEFAULTS, ...timings };
++  const seg = {
++    targetS: undefined,
++    resumeTs: undefined,
++    accepted: 0,
++    hasAudio: undefined, // decided with the first segment (whether audio came with it)
++  };
++  let writer; // made once the first segment says whether there is audio
++  let n = 0;
++  let cur = null; // the segment being written: { startM, pdtMs, chunks, independent }
++  let lastTs;
++  let lastM;
++  let resumeM = 0;
++  let waitKey = false;
++  let audioNext; // media ms of the next audio frame
++  let firstFrames = []; // the first segment's frames, held until it ends (the PMT needs to know about audio)
++
++  const maxSegMs = () => (seg.targetS !== undefined ? seg.targetS * 1000 + 400 : 10_000);
++  const pts = (m) => PTS_BASE + Math.round(m * 90);
++
++  function open(m, ts, independent) {
++    cur = { startM: m, pdtMs: ts, chunks: [], independent };
++    if (writer) cur.chunks.push(writer.start());
++  }
++  function close(endM) {
++    if (!cur) return;
++    if (!writer) flushFirst();
++    const durMs = Math.max(1, endM - cur.startM);
++    if (seg.targetS === undefined) seg.targetS = Math.max(t.minTargetS, Math.ceil(durMs / 1000 - 0.001));
++    onSegment({
++      n: n++,
++      data: Buffer.concat(cur.chunks),
++      durMs,
++      pdtMs: cur.pdtMs,
++      startMs: cur.startM,
++      independent: cur.independent,
++    });
++    cur = null;
++  }
++  /** The first segment is written only when it ends: then it is known whether the stream has sound. */
++  function flushFirst() {
++    seg.hasAudio = audio && firstFrames.some((f) => f.kind === "audio");
++    writer = createTsWriter({ audio: seg.hasAudio });
++    cur.chunks = [writer.start()];
++    for (const f of firstFrames) cur.chunks.push(f.kind === "video" ? writer.video(f) : writer.audio(f));
++    firstFrames = null;
++  }
++  function put(kind, f) {
++    if (writer) cur.chunks.push(kind === "video" ? writer.video(f) : writer.audio(f));
++    else firstFrames.push({ kind, ...f });
++  }
++
++  seg.video = ({ body, ts, keyframe, fps }) => {
++    if (waitKey) {
++      // a new piece: from the keyframe the last one stopped at (the camera may start a keyframe earlier)
++      if (!keyframe || (seg.resumeTs !== undefined && ts < seg.resumeTs - 1)) return;
++      waitKey = false;
++    }
++    const frameMs = 1000 / (fps > 0 && fps <= 60 ? fps : 15);
++    let m;
++    let gap = false;
++    if (lastTs === undefined) m = resumeM;
++    else {
++      const dt = ts - lastTs;
++      gap = dt <= 0 || dt > t.gapMs;
++      m = lastM + (gap ? frameMs : dt / speed);
++    }
++    if (!cur) {
++      if (!keyframe) return;
++      open(m, ts, true);
++    } else if (keyframe && (gap || m - cur.startM >= t.segmentMs - frameMs / 2)) {
++      close(m);
++      open(m, ts, true);
++    } else if (m - cur.startM > maxSegMs()) {
++      close(m); // no keyframe in time: a segment that doesn't start with one (rare; the playlist stays valid)
++      open(m, ts, false);
++    }
++    seg.accepted++;
++    lastTs = ts;
++    lastM = m;
++    if (audioNext === undefined || Math.abs(audioNext - m) > 500) audioNext = undefined; // re-anchored at the next audio
++    put("video", { body, pts: pts(m), keyframe });
++  };
++  seg.audio = ({ body }) => {
++    if (!cur || waitKey || speed !== 1 || !audio) return;
++    if (seg.hasAudio === false) return;
++    const frames = adtsFrames(body);
++    if (!frames.length) return;
++    audioNext ??= lastM; // with the video frame it came after
++    put("audio", { body, pts: pts(audioNext) });
++    for (const f of frames) audioNext += (f.samples * 1000) / f.rate;
++  };
++  seg.endPiece = () => {
++    if (cur) {
++      seg.resumeTs = cur.pdtMs;
++      resumeM = cur.startM;
++      if (!writer) firstFrames = [];
++      cur = null;
++    } else if (lastTs !== undefined) {
++      seg.resumeTs = lastTs + 1;
++      resumeM = lastM;
++    }
++    lastTs = undefined;
++    audioNext = undefined;
++    waitKey = true;
++    seg.accepted = 0;
++  };
++  seg.finish = () => {
++    if (cur && lastM !== undefined) close(lastM + 1000 / 15 / speed);
++    cur = null;
++  };
++  return seg;
++}
++
++/** The playlist text for a stream's segments (see the top of this file). */
++export function playlistText({ segments, targetS, ended, reason, base = "" }) {
++  const lines = [
++    "#EXTM3U",
++    "#EXT-X-VERSION:3",
++    `#EXT-X-TARGETDURATION:${targetS}`,
++    "#EXT-X-MEDIA-SEQUENCE:0",
++    "#EXT-X-PLAYLIST-TYPE:EVENT",
++    "#EXT-X-START:TIME-OFFSET=0",
++  ];
++  for (const s of segments) {
++    lines.push(
++      `#EXT-X-PROGRAM-DATE-TIME:${isoMs(s.pdtMs)}`,
++      `#EXTINF:${(s.durMs / 1000).toFixed(3)},`,
++      `${base}${s.n}.ts`,
++    );
++  }
++  if (ended) lines.push(`# eufy-ended: ${reason ?? "end"}`, "#EXT-X-ENDLIST");
++  return lines.join("\n") + "\n";
++}
++
++export function createPlaybackStreams(ctx) {
++  const t = { ...STREAM_DEFAULTS, ...ctx.streamTimings };
++  const root = ctx.streamDir ?? path.join(os.tmpdir(), "eufy-hls");
++  const lock = (fn) => (ctx.withDbLock ? ctx.withDbLock(fn) : fn());
++  const log = (line) => ctx.eventLog?.(line);
++  const streams = new Map(); // id -> stream
++
++  // Streams of an earlier run are stale.
++  void fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
++
++  const ticker = setInterval(() => {
++    for (const st of streams.values()) checkViewer(st);
++  }, 1000);
++  ticker.unref?.();
++
++  /** How far (media ms) the viewer can have got: the newest segment it asked for, or the time since it first asked. */
++  function viewerAt(st) {
++    if (!st.firstAsk) return 0;
++    const asked = st.frontier >= 0 ? st.segments[st.frontier].startMs + st.segments[st.frontier].durMs : 0;
++    return Math.min(asked, Date.now() - st.firstAsk);
++  }
++  /**
++   * The segments the playlist shows: the first ones at once, then as real time passes plus `publishLeadMs`. The
++   * surplus waits in the bridge, so the playlist grows steadily while the camera is paused between pieces (AVPlayer
++   * logs "Playlist File unchanged for longer than 1.5 * target duration" otherwise) and a player that loads everything
++   * listed can't pull it all at once.
++   */
++  function shownSegments(st) {
++    const upTo = Date.now() - st.created + t.publishLeadMs;
++    let n = Math.min(st.segments.length, Math.max(t.firstSegments, 0));
++    while (n < st.segments.length && st.segments[n].startMs <= upTo) n++;
++    return n === st.segments.length ? st.segments : st.segments.slice(0, n);
++  }
++  const writtenMs = (st) => {
++    const s = st.segments.at(-1);
++    return s ? s.startMs + s.durMs : 0;
++  };
++  const aheadMs = (st) => writtenMs(st) - viewerAt(st);
++
++  function checkViewer(st) {
++    if (st.removed) return;
++    const now = Date.now();
++    const idle = st.lastAsk ? now - st.lastAsk > t.viewerIdleMs : now - st.created > t.firstRequestMs;
++    if (idle) return remove(st, "idle");
++    if (now - st.created > t.maxLifeMs) return remove(st, "too long");
++    if (!st.ended) wake(st);
++  }
++  function wake(st) {
++    const w = st.waiters;
++    st.waiters = [];
++    for (const r of w) r();
++  }
++  const changed = (st) => new Promise((r) => st.waiters.push(r));
++
++  /** The camera stops for good: the playlist ends, the slot is given back once the playback settled. */
++  function end(st, reason) {
++    if (st.ended) return;
++    st.ended = true;
++    st.reason = reason;
++    st.stop.abort();
++    log(`/hls ${st.sn} ${st.id}: ended (${reason}), ${st.segments.length} segments`);
++    wake(st);
++  }
++  /** Ended, and its files deleted. */
++  function remove(st, reason) {
++    end(st, reason);
++    if (st.removed) return;
++    st.removed = true;
++    streams.delete(st.id);
++    void st.done.then(() => fs.promises.rm(st.dir, { recursive: true, force: true })).catch(() => {});
++  }
++
++  function prune(st) {
++    const behind = viewerAt(st) - t.keepBehindMs;
++    for (const s of st.segments) {
++      if (s.startMs + s.durMs >= behind) break;
++      if (s.deleted) continue;
++      s.deleted = true;
++      void fs.promises.rm(s.file, { force: true }).catch(() => {});
++    }
++  }
++
++  /** Plays the camera piece by piece into the stream until it ends. */
++  async function run(st, cam, slot) {
++    const ct = ctx.continuousTimings ?? {}; // (read now: continuous.mjs is wired next to this module)
++    const signal = AbortSignal.any([slot.signal, st.stop.signal]);
++    const seg = createSegmenter({
++      speed: st.speed,
++      timings: t,
++      onSegment: (s) => {
++        const file = path.join(st.dir, `${s.n}.ts`);
++        fs.writeFileSync(`${file}.tmp`, s.data);
++        fs.renameSync(`${file}.tmp`, file);
++        st.segments.push({ n: s.n, file, durMs: s.durMs, pdtMs: s.pdtMs, startMs: s.startMs, bytes: s.data.length });
++        st.bytes += s.data.length;
++        st.targetS = seg.targetS;
++        if (st.firstMs === undefined) {
++          st.firstMs = s.pdtMs;
++          log(
++            `/hls ${st.sn} ${st.id}: first segment ${s.durMs} ms after ${Date.now() - st.created} ms (target ${seg.targetS} s)`,
++          );
++        }
++        prune(st);
++        wake(st);
++      },
++    });
++    let first = true;
++    try {
++      while (!st.ended) {
++        // Room ahead of the viewer (the first piece doesn't wait).
++        while (!first && !st.ended && aheadMs(st) > t.resumeMs) await changed(st);
++        if (st.ended) break;
++        const session = ctx.continuousSession?.(cam);
++        if (!session) {
++          if (first) st.failure = { status: 503, error: "the camera is not connected" };
++          end(st, "disconnected");
++          break;
++        }
++        const before = st.segments.length;
++        const begin = first ? st.start : Math.floor(seg.resumeTs / 1000);
++        const dec = createFrameDecoder({ sn: st.sn, p2pDid: cam.p2pDid, onVideo: seg.video, onAudio: seg.audio });
++        const sink = {
++          setCode: (c) => dec.setCode(c),
++          push: (f) => dec.push(f),
++          get done() {
++            return st.ended || aheadMs(st) >= t.aheadMs;
++          },
++          result: () => (seg.accepted > 0 ? { accepted: seg.accepted } : undefined),
++        };
++        const rec = await lock(() => {
++          if (signal.aborted) return { status: 409, cancelled: true };
++          return playRecording(session, {
++            sn: st.sn,
++            accountId: cam.accountId,
++            p2pDid: cam.p2pDid,
++            begin,
++            speed: st.speed,
++            channel: cam.channel,
++            idleMs: ct.idleMs ?? 10_000,
++            fallbackMs: ct.fallbackMs ?? 5_000,
++            settleQuietMs: ct.settleQuietMs ?? 300,
++            settleMaxMs: ct.settleMaxMs ?? 2_000,
++            deadline: Date.now() + Math.min(t.pieceMs, (ct.hardMs ?? 45_000) - (ct.settleMaxMs ?? 2_000)),
++            signal,
++            sink,
++            log: (line) => log(`/hls ${st.sn} ${st.id}: ${line}`),
++          });
++        });
++        const wrote = st.segments.length - before;
++        if (rec.cancelled) {
++          end(st, st.ended ? st.reason : "preempted");
++          break;
++        }
++        if (first && !wrote && !rec.accepted) {
++          // Nothing usable from the start: no recording then, or nothing that decrypts.
++          const nothing = rec.status === 504 && /no recording/.test(rec.error ?? "");
++          st.failure = {
++            status: rec.status ?? 502,
++            error: rec.error ?? "the camera sent nothing",
++            reason: nothing ? "nothing" : "no key code",
++          };
++          if (rec.status === 502) st.failure.reason = "undecryptable";
++          end(st, nothing ? "end" : "error");
++          break;
++        }
++        if (rec.ended === "stream went quiet" || !wrote) {
++          // The camera ran out of recording (or a piece added nothing): what came is the end of the stream.
++          seg.finish();
++          end(st, rec.status && !rec.accepted ? "error" : "end");
++          break;
++        }
++        seg.endPiece();
++        first = false;
++      }
++    } catch (e) {
++      log(`/hls ${st.sn} ${st.id}: failed: ${e?.message ?? e}`);
++      st.failure ??= { status: 502, error: "the stream failed" };
++      end(st, "error");
++    } finally {
++      slot.release(); // after playRecording answered: the stop was sent and the camera settled
++      wake(st);
++    }
++  }
++
++  /** Start a stream: `{ status: 200, body }` once its first segments are written, or `{ status, error, reason? }`. */
++  async function startPlaybackStream(sn, { start: startRaw, speed: speedRaw } = {}) {
++    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
++    const start = Number(startRaw);
++    const speed = speedRaw == null || speedRaw === "" ? 1 : Number(speedRaw);
++    if (startRaw == null || !Number.isInteger(start) || start <= 0)
++      return { status: 400, error: "start must be Unix seconds" };
++    if (speed !== 1 && speed !== 4) return { status: 400, error: "speed must be 1 or 4" };
++    const cam = (await ctx.continuousCamera?.(sn)) ?? { status: 404, error: "unsupported" };
++    if (!cam.dev) return cam;
++    if (ctx.downloadRunning?.(cam.stationSn))
++      return { status: 409, error: "an event download is running on this camera" };
++    if (!ctx.continuousSession?.(cam)) return { status: 503, error: "the camera is not connected" };
++    const id = randomBytes(8).toString("hex");
++    // The camera's playback slot. Policy: a stream takes it from a clip, another stream or an export.
++    const slots = ctx.playbackSlots;
++    const slot = slots
++      ? await slots.claim(cam.stationSn, { kind: "stream", key: id, preempt: true })
++      : { signal: new AbortController().signal, release() {} };
++    if (slot.superseded) return { status: 409, error: "replaced by a newer playback", cancelled: true };
++    if (slot.busy) return { status: 409, error: `another playback is running on this camera (${slot.busy.kind})` };
++    // Room for this one: the oldest ended streams go first.
++    const others = [...streams.values()].sort((a, b) => Number(b.ended) - Number(a.ended) || a.created - b.created);
++    while (others.length >= t.maxStreams) remove(others.shift(), "too many");
++    const st = {
++      id,
++      sn,
++      stationSn: cam.stationSn,
++      start,
++      speed,
++      dir: path.join(root, id),
++      created: Date.now(),
++      segments: [],
++      bytes: 0,
++      frontier: -1,
++      firstAsk: 0,
++      lastAsk: 0,
++      targetS: undefined,
++      firstMs: undefined,
++      ended: false,
++      removed: false,
++      reason: undefined,
++      failure: undefined,
++      stop: new AbortController(),
++      waiters: [],
++    };
++    try {
++      await fs.promises.mkdir(st.dir, { recursive: true });
++    } catch (e) {
++      slot.release();
++      return { status: 500, error: `couldn't make the stream folder: ${e?.message ?? e}` };
++    }
++    streams.set(id, st);
++    log(`/hls ${sn} ${id}: start ${start} speed ${speed}`);
++    st.done = run(st, cam, slot);
++    let timer;
++    let timedOut = false;
++    const giveUp = new Promise((r) => (timer = setTimeout(r, t.startMs))).then(() => (timedOut = true));
++    while (!st.ended && st.segments.length < t.firstSegments && !timedOut) await Promise.race([changed(st), giveUp]);
++    clearTimeout(timer);
++    if (st.segments.length && (st.segments.length >= t.firstSegments || st.ended))
++      return { status: 200, body: { id, start: st.firstMs, speed, target: st.targetS } };
++    const failure = st.failure ?? { status: 504, error: "the camera sent nothing in time" };
++    remove(st, st.reason ?? "error");
++    log(`/hls ${sn} ${id} → ${failure.status} ${failure.error}`);
++    return failure;
++  }
++
++  /** The stream `id` of camera `sn`, noting that its viewer asked for something. */
++  function streamFor(sn, id) {
++    const st = ID_RE.test(String(id)) ? streams.get(id) : undefined;
++    if (!st || st.sn !== sn) return undefined;
++    st.lastAsk = Date.now();
++    st.firstAsk ||= st.lastAsk;
++    return st;
++  }
++
++  function stopPlaybackStream(sn, id) {
++    const st = streamFor(sn, id);
++    if (!st) return { status: 404, error: "no such stream" };
++    remove(st, "stopped");
++    return { status: 200, body: { stopped: id, segments: st.segments.length } };
++  }
++
++  /**
++   * The /hls/<sn>/... routes: `{ status, body }` (JSON), `{ status: 200, text, type }`, `{ status: 200, file,
++   * type }`, or `{ status, error }`.
++   */
++  async function playbackStreamRequest(method, url) {
++    const [, , sn, id, name, extra] = url.pathname.split("/");
++    if (!id) {
++      if (method !== "POST") return { status: 405, error: "POST to start a stream" };
++      return startPlaybackStream(sn, { start: url.searchParams.get("start"), speed: url.searchParams.get("speed") });
++    }
++    if (extra !== undefined) return { status: 404, error: "no such stream" };
++    if ((method === "POST" && name === "stop") || (method === "DELETE" && !name)) return stopPlaybackStream(sn, id);
++    if (method !== "GET" && method !== "HEAD") return { status: 405, error: "GET" };
++    const st = streamFor(sn, id);
++    if (!st) return { status: 404, error: "no such stream" };
++    if (name === "index.m3u8") {
++      const shown = shownSegments(st);
++      return {
++        status: 200,
++        type: "application/vnd.apple.mpegurl",
++        text: playlistText({
++          segments: shown,
++          targetS: st.targetS ?? t.minTargetS,
++          ended: st.ended && shown.length === st.segments.length,
++          reason: st.reason,
++        }),
++      };
++    }
++    const m = /^(\d{1,7})\.ts$/.exec(name ?? "");
++    const s = m && st.segments[Number(m[1])];
++    if (!s) return { status: 404, error: "no such segment" };
++    if (s.deleted) return { status: 410, error: "that segment is gone" };
++    if (s.n > st.frontier) st.frontier = s.n;
++    prune(st);
++    if (!st.ended && aheadMs(st) <= t.resumeMs) wake(st);
++    return { status: 200, type: "video/mp2t", file: s.file };
++  }
++
++  /** Stop every stream (bridge shutdown): each camera playback gets its stop. */
++  async function stopPlaybackStreams() {
++    const all = [...streams.values()];
++    for (const st of all) remove(st, "stopped");
++    await Promise.race([Promise.allSettled(all.map((st) => st.done)), sleep(3000)]);
++  }
++
++  return {
++    startPlaybackStream,
++    stopPlaybackStream,
++    playbackStreamRequest,
++    stopPlaybackStreams,
++    playbackStreams: streams,
++  };
++}
+diff --git a/test/playback-stream-ffmpeg.test.mjs b/test/playback-stream-ffmpeg.test.mjs
+new file mode 100644
+index 0000000..09ff64d
+--- /dev/null
++++ b/test/playback-stream-ffmpeg.test.mjs
+@@ -0,0 +1,118 @@
++// The HLS segments playback-stream.mjs writes, checked by the real ffmpeg/ffprobe (skipped where they or libx264
++// are missing). ffmpeg makes a few seconds of H.264 (a keyframe a second, no B-frames, as the camera records) and
++// ADTS AAC (16 kHz mono); they are cut into camera-shaped frames, run through the segmenter in two pieces, written
++// as a playlist and segments, and read back: both streams found, every packet decodes without an error, the
++// timestamps run on without a jump across segments and pieces, and the length is the footage's.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { spawnSync } from "node:child_process";
++
++import { createSegmenter, playlistText, PTS_BASE } from "../src/playback-stream.mjs";
++import { adtsFrames } from "../src/mpegts.mjs";
++
++const T0 = 1_765_000_000_000;
++// Every child has a hard timeout (spawnSync kills it then), so none outlives the test.
++const run = (cmd, args) => spawnSync(cmd, args, { encoding: "utf8", timeout: 60_000, maxBuffer: 64 << 20 });
++const usable =
++  run("ffmpeg", ["-hide_banner", "-encoders"]).stdout?.includes("libx264") && run("ffprobe", ["-version"]).status === 0;
++
++/** Annex-B access units, split on the access unit delimiters x264 writes (aud=1), the delimiters taken out. */
++function accessUnits(buf) {
++  const starts = [];
++  for (let i = 0; i + 4 < buf.length; i++)
++    if (buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 0 && buf[i + 3] === 1 && (buf[i + 4] & 0x1f) === 9)
++      starts.push(i);
++  return starts.map((s, k) => {
++    const au = buf.subarray(s, starts[k + 1] ?? buf.length);
++    const body = au.subarray(6); // without the 6-byte AUD, as the camera sends pictures
++    let keyframe = false;
++    for (let i = 0; i + 4 < body.length; i++)
++      if (body[i] === 0 && body[i + 1] === 0 && body[i + 2] === 1 && (body[i + 3] & 0x1f) === 5) keyframe = true;
++    return { body: Buffer.from(body), keyframe };
++  });
++}
++
++test(
++  "the segments are valid HLS for ffmpeg: both streams, no decode errors, continuous timestamps",
++  { skip: !usable },
++  () => {
++    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hls-ffmpeg-"));
++    try {
++      const v = path.join(dir, "v.h264");
++      const a = path.join(dir, "a.aac");
++      const made = run("ffmpeg", [
++        ...["-hide_banner", "-loglevel", "error", "-y"],
++        ...[
++          "-f",
++          "lavfi",
++          "-i",
++          "testsrc2=size=640x360:rate=15",
++          "-f",
++          "lavfi",
++          "-i",
++          "sine=frequency=440:sample_rate=16000",
++        ],
++        ...["-t", "6", "-map", "0:v", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0", "-g", "15"],
++        ...["-x264-params", "keyint=15:min-keyint=15:scenecut=0:aud=1", "-f", "h264", v],
++        ...["-t", "6", "-map", "1:a", "-c:a", "aac", "-ac", "1", "-b:a", "32k", "-f", "adts", a],
++      ]);
++      assert.equal(made.status, 0, made.stderr);
++      const pictures = accessUnits(fs.readFileSync(v));
++      const audio = fs.readFileSync(a);
++      const sound = adtsFrames(audio).map((f) => audio.subarray(f.offset, f.offset + f.length));
++      assert.equal(pictures.length, 90);
++      // Camera-shaped: a picture every 1/15 s, audio frames (64 ms) between them by time.
++      const frames = [];
++      pictures.forEach((p, i) => frames.push({ ts: T0 + Math.round((i * 1000) / 15), video: p }));
++      sound.forEach((s, i) => frames.push({ ts: T0 + i * 64 + 0.5, audio: s }));
++      frames.sort((x, y) => x.ts - y.ts);
++      const segments = [];
++      const seg = createSegmenter({
++        onSegment: (s) => {
++          fs.writeFileSync(path.join(dir, `${s.n}.ts`), s.data);
++          segments.push(s);
++        },
++      });
++      const give = (f) =>
++        f.video
++          ? seg.video({ body: f.video.body, ts: f.ts, keyframe: f.video.keyframe, fps: 15 })
++          : seg.audio({ body: f.audio });
++      // Two pieces: the camera stops 3.5 s in, and starts again a keyframe early.
++      for (const f of frames.filter((x) => x.ts < T0 + 3500)) give(f);
++      seg.endPiece();
++      for (const f of frames.filter((x) => x.ts >= T0 + 2000)) give(f);
++      seg.finish();
++      fs.writeFileSync(path.join(dir, "index.m3u8"), playlistText({ segments, targetS: seg.targetS, ended: true }));
++      assert.equal(segments.length, 6);
++
++      const playlist = path.join(dir, "index.m3u8");
++      const decode = run("ffmpeg", ["-hide_banner", "-v", "error", "-i", playlist, "-f", "null", "-"]);
++      assert.equal(decode.status, 0, decode.stderr);
++      assert.equal(decode.stderr.trim(), "", "no decode errors");
++      const probe = JSON.parse(
++        run("ffprobe", [
++          ...["-v", "error", "-of", "json", "-show_streams", "-show_format"],
++          ...["-show_entries", "packet=stream_index,pts,flags", playlist],
++        ]).stdout,
++      );
++      const codecs = probe.streams.map((s) => s.codec_name).sort();
++      assert.deepEqual(codecs, ["aac", "h264"]);
++      const vIndex = probe.streams.find((s) => s.codec_name === "h264").index;
++      const vp = probe.packets.filter((p) => p.stream_index === vIndex).map((p) => p.pts);
++      assert.equal(vp.length, 90, "every picture once");
++      assert.equal(vp[0], PTS_BASE);
++      // (the frame clock is whole milliseconds: 66 or 67 ms apart)
++      for (let i = 1; i < vp.length; i++)
++        assert.ok(Math.abs(vp[i] - vp[i - 1] - 6000) <= 90, `picture ${i}: ${vp[i] - vp[i - 1]}`);
++      const ap = probe.packets.filter((p) => p.stream_index !== vIndex).map((p) => p.pts);
++      for (let i = 1; i < ap.length; i++) assert.ok(ap[i] > ap[i - 1], "audio in order");
++      assert.ok(Math.abs(ap[0] - PTS_BASE) < 9000, "sound starts with the picture");
++      assert.ok(Math.abs(Number(probe.format.duration) - 6) < 0.2, `duration ${probe.format.duration}`);
++    } finally {
++      fs.rmSync(dir, { recursive: true, force: true });
++    }
++  },
++);
+diff --git a/test/playback-stream.test.mjs b/test/playback-stream.test.mjs
+new file mode 100644
+index 0000000..388a118
+--- /dev/null
++++ b/test/playback-stream.test.mjs
+@@ -0,0 +1,625 @@
++// playback-stream.mjs and mpegts.mjs: the continuous recording as a growing HLS playlist (/hls/<sn>).
++//
++// - The TS writer: 188-byte packets, PAT/PMT with valid CRCs (and no audio stream when there's no sound), PTS and
++//   PCR where they belong, continuity counters per PID, an access unit delimiter before every picture.
++// - The segmenter: segments start at keyframes about a second apart, with exact durations and the recording time of
++//   their first frame; a gap in the recording starts a segment and is closed up in media time; 4x is written as a
++//   stream that plays 4x; a new piece joins the last one without a seam.
++// - The routes, with a fake camera: the start answers once the first segment is written; the playlist is an EVENT
++//   playlist that starts at its beginning; the camera stops once enough is buffered ahead of the viewer and plays
++//   again (one DB lock per piece) when the viewer catches up; stop, a viewer that went away, and a later stream
++//   (preemption) all end the camera playback; no recording → 504 "nothing"; the doorbell is unsupported.
++// All serials, ids and codes here are made up.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import http from "node:http";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++import { EventEmitter } from "node:events";
++import { createCipheriv } from "node:crypto";
++import { getImageKey } from "@mega-yfue/eufy-sdk";
++
++import { loadConfig } from "../src/config.mjs";
++import { createState } from "../src/state.mjs";
++import { createContinuous } from "../src/continuous.mjs";
++import { createPlaybackStreams, createSegmenter, playlistText, PTS_BASE } from "../src/playback-stream.mjs";
++import { adtsFrames, createTsWriter, crc32mpeg, PID_AUDIO, PID_VIDEO } from "../src/mpegts.mjs";
++
++process.env.BRIDGE_STREAM_CONSUMER_LOG_MS = "0";
++const { createHttpHandler } = await import("../src/http-routes.mjs");
++
++const SN = "T8W11XXXXXXXXXXX";
++const DID = "TESTDID-000000-ABCDE";
++const ADMIN = "made-up-admin-id";
++const CODE = "0187654321";
++const DOORBELL = "T8210XXXXXXXXXXX";
++const CHIME = "T8020XXXXXXXXXXX";
++const T0 = 1_765_000_000_000; // the recording's clock (Unix ms), on a whole second
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++
++const keyOf = (code) => Buffer.from(getImageKey(SN, DID, code), "utf-8").subarray(0, 16);
++function sealedKeyframe(code = CODE) {
++  const body = Buffer.alloc(200, 0x22);
++  body.writeUInt32BE(1, 0);
++  body[4] = 0x67;
++  const c = createCipheriv("aes-128-ecb", keyOf(code), null);
++  c.setAutoPadding(false);
++  Buffer.concat([c.update(body.subarray(0, 128)), c.final()]).copy(body, 0);
++  return body;
++}
++const P_FRAME = Buffer.from([0, 0, 0, 1, 0x41, 9, 9, 9]);
++const IDR = Buffer.concat([Buffer.from([0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 0, 1, 0x65]), Buffer.alloc(300, 7)]);
++function videoFrame(ts, { keyframe = false, body = P_FRAME, signCode = keyframe ? 1 : 0 } = {}) {
++  const h = Buffer.alloc(22);
++  h.writeUInt32LE(body.length, 0);
++  h[4] = keyframe ? 1 : 0;
++  h.writeUInt16LE(15, 8);
++  h.writeUInt16LE(2304, 10);
++  h.writeUInt16LE(1296, 12);
++  h.writeBigUInt64LE(BigInt(ts), 14);
++  return { commandId: 1300, channel: 101, dataType: 1, signCode, raw: Buffer.concat([h, body]) };
++}
++/** One ADTS frame (AAC-LC, 16 kHz, mono: 64 ms). */
++function adts(payload = 20) {
++  const len = 7 + payload;
++  return Buffer.concat([
++    Buffer.from([
++      0xff,
++      0xf1,
++      (1 << 6) | (8 << 2),
++      (1 << 6) | (len >> 11),
++      (len >> 3) & 0xff,
++      ((len & 7) << 5) | 0x1f,
++      0xfc,
++    ]),
++    Buffer.alloc(payload, 0x11),
++  ]);
++}
++const audioFrame = () => ({
++  commandId: 1301,
++  channel: 101,
++  signCode: 0,
++  raw: Buffer.concat([Buffer.alloc(16), adts()]),
++});
++const codeFrame = (code = CODE) => {
++  const data = Buffer.alloc(48, 0xcc);
++  data.write(code + "\0", 0, "latin1");
++  return { commandId: 6001, channel: 0, dataType: 2, signCode: 1, data, raw: data };
++};
++
++/** The recording: `seconds` from `from`, 15 fps, a keyframe every 15 frames, an audio frame every 4th picture. */
++function recording(from, seconds) {
++  const out = [];
++  for (let i = 0; i < seconds * 15; i++) {
++    const ts = from + Math.round((i * 1000) / 15);
++    out.push({ ts, frame: i % 15 === 0 ? videoFrame(ts, { keyframe: true, body: sealedKeyframe() }) : videoFrame(ts) });
++    if (i % 4 === 0) out.push({ ts, frame: audioFrame() });
++  }
++  return out;
++}
++
++/**
++ * A fake camera that plays `rec` (from recording()) from the keyframe at or before the second asked for, a frame
++ * every `everyMs`, until it's stopped or the recording ends (then it's quiet). Records every request.
++ */
++function recordingCamera(rec, { everyMs = 1 } = {}) {
++  const s = Object.assign(new EventEmitter(), {
++    isConnected: true,
++    sent: [],
++    sendStringPayloadCommand(cmd, json) {
++      const r = JSON.parse(json);
++      s.sent.push(r.data);
++      clearInterval(s.timer);
++      if (r.data.cmd !== 0) return;
++      const begin = r.data.begin_time * 1000;
++      if (!rec.length || begin > rec.at(-1).ts) return; // nothing recorded after that
++      let i = rec.findLastIndex((x) => x.ts <= begin && x.frame.raw[4] === 1 && x.frame.commandId === 1300);
++      if (i < 0) i = rec.findIndex((x) => x.ts >= begin);
++      if (i < 0) return; // nothing recorded after that
++      setImmediate(() => s.emit("data", codeFrame()));
++      s.timer = setInterval(() => {
++        if (i >= rec.length) return clearInterval(s.timer);
++        s.emit("data", rec[i++].frame);
++        if (rec[i]?.frame.commandId === 1301) s.emit("data", rec[i++].frame);
++      }, everyMs);
++    },
++    sendRawLevel2() {
++      return false;
++    },
++  });
++  return s;
++}
++const starts = (s) => s.sent.filter((d) => d.cmd === 0);
++const stops = (s) => s.sent.filter((d) => d.cmd === 3);
++
++const indoorDevice = {
++  sn: SN,
++  model: "T8W11C",
++  deviceClass: "camera",
++  stationSn: SN,
++  channel: 0,
++  p2pDid: DID,
++  raw: { device_channel: 0, member: { admin_user_id: ADMIN } },
++};
++const doorbellDevices = [
++  { sn: DOORBELL, model: "T8210", deviceClass: "camera", stationSn: CHIME, channel: 0, raw: { device_channel: 0 } },
++  { sn: CHIME, model: "T8020", deviceClass: "homebase", stationSn: CHIME, p2pDid: "CHIMEDID", raw: {} },
++];
++
++async function setup(session, streamTimings = {}) {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hls-"));
++  const config = loadConfig({ EUFY_EMAIL: "x@y.z", EUFY_PASSWORD: "pw" });
++  const state = createState();
++  state.flags.ready = true;
++  const t = { dir, locks: 0, held: 0, maxHeld: 0, logs: [] };
++  const eufy = Object.assign(new EventEmitter(), {
++    getDevices: async () => [indoorDevice, ...doorbellDevices],
++    getP2pSessions: () => new Map([[SN, session]]),
++  });
++  const ctx = {
++    ...config,
++    state,
++    eufy,
++    eventImageDir: dir,
++    playbackDir: path.join(dir, "playback"),
++    streamDir: path.join(dir, "hls"),
++    eventLog: (line) => t.logs.push(line),
++    broadcast: () => {},
++    continuousTimings: {
++      idleMs: 300,
++      fallbackMs: 150,
++      replyMs: 200,
++      hardMs: 5000,
++      settleQuietMs: 20,
++      settleMaxMs: 200,
++    },
++    streamTimings: { aheadMs: 6000, resumeMs: 3000, pieceMs: 3000, ...streamTimings },
++    withDbLock: async (fn) => {
++      t.locks++;
++      const since = Date.now();
++      try {
++        return await fn();
++      } finally {
++        t.maxHeld = Math.max(t.maxHeld, Date.now() - since);
++      }
++    },
++    muxClip: async (clip, out) => fs.promises.writeFile(out, Buffer.from("0123456789")),
++  };
++  Object.assign(ctx, createContinuous(ctx));
++  Object.assign(ctx, createPlaybackStreams(ctx));
++  t.ctx = ctx;
++  const handler = createHttpHandler(ctx);
++  const server = http.createServer((req, res) => void handler(req, res));
++  await new Promise((r) => server.listen(0, "127.0.0.1", r));
++  t.port = server.address().port;
++  t.close = async () => {
++    await ctx.stopPlaybackStreams();
++    clearInterval(session.timer);
++    server.closeAllConnections();
++    await new Promise((r) => server.close(r));
++    fs.rmSync(dir, { recursive: true, force: true });
++  };
++  return t;
++}
++
++function request(t, method, p) {
++  return new Promise((resolve, reject) => {
++    http
++      .request({ host: "127.0.0.1", port: t.port, path: p, method }, (res) => {
++        const chunks = [];
++        res.on("data", (c) => chunks.push(c));
++        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
++      })
++      .on("error", reject)
++      .end();
++  });
++}
++const json = (r) => JSON.parse(r.body.toString());
++const until = async (what, cond, ms = 3000) => {
++  for (const end = Date.now() + ms; Date.now() < end; await sleep(5)) if (cond()) return;
++  assert.fail(`timed out waiting for ${what}`);
++};
++/** The segment names and EXTINF / PROGRAM-DATE-TIME of a playlist. */
++function parsePlaylist(text) {
++  const segs = [];
++  let dur;
++  let pdt;
++  for (const line of text.split("\n")) {
++    if (line.startsWith("#EXTINF:")) dur = parseFloat(line.slice(8));
++    else if (line.startsWith("#EXT-X-PROGRAM-DATE-TIME:")) pdt = Date.parse(line.slice(25));
++    else if (line && !line.startsWith("#")) segs.push({ uri: line, dur, pdt });
++  }
++  return segs;
++}
++
++// ---------- the TS writer ----------
++
++/** The TS packets of `buf` as { pid, pusi, cc, af, payload }. */
++function packets(buf) {
++  assert.equal(buf.length % 188, 0, "whole packets");
++  const out = [];
++  for (let o = 0; o < buf.length; o += 188) {
++    const p = buf.subarray(o, o + 188);
++    assert.equal(p[0], 0x47, "sync byte");
++    const afc = (p[3] >> 4) & 3;
++    const afLen = afc & 2 ? p[4] + 1 : 0;
++    out.push({
++      pid: ((p[1] & 0x1f) << 8) | p[2],
++      pusi: !!(p[1] & 0x40),
++      cc: p[3] & 0x0f,
++      af: afLen ? p.subarray(4, 4 + afLen) : null,
++      payload: afc & 1 ? p.subarray(4 + afLen) : Buffer.alloc(0),
++    });
++  }
++  return out;
++}
++const readPts = (b) =>
++  ((b[0] >> 1) & 7) * 2 ** 30 + ((b[1] << 7) | (b[2] >> 1)) * 2 ** 15 + ((b[3] << 7) | (b[4] >> 1));
++
++test("the TS writer: PAT and PMT with valid CRCs, PTS and PCR, continuity counters, an AUD before each picture", () => {
++  const w = createTsWriter();
++  const ts = Buffer.concat([
++    w.start(),
++    w.video({ body: IDR, pts: PTS_BASE, keyframe: true }),
++    w.audio({ body: adts(), pts: PTS_BASE }),
++  ]);
++  const p = packets(ts);
++  // PAT then PMT: CRC over a section including its CRC is 0 for the MPEG-2 CRC.
++  for (const [i, pid] of [
++    [0, 0],
++    [1, 0x1000],
++  ]) {
++    assert.equal(p[i].pid, pid);
++    const len = ((p[i].payload[2] & 0x0f) << 8) | p[i].payload[3];
++    assert.equal(crc32mpeg(p[i].payload.subarray(1, 4 + len)), 0, `section CRC of PID ${pid}`);
++  }
++  const pmt = p[1].payload;
++  assert.deepEqual([pmt[13], pmt[18]], [0x1b, 0x0f], "H.264 and ADTS AAC");
++  const video = p.filter((x) => x.pid === PID_VIDEO);
++  assert.ok(video[0].pusi && video[0].af[1] & 0x40 && video[0].af[1] & 0x10, "random access + PCR on the first packet");
++  const pcrBase = video[0].af.readUInt32BE(2) * 2 + (video[0].af[6] >> 7);
++  assert.equal(pcrBase, PTS_BASE - 9000);
++  const pes = Buffer.concat(video.map((x) => x.payload));
++  assert.deepEqual([...pes.subarray(0, 4)], [0, 0, 1, 0xe0]);
++  assert.equal(readPts(pes.subarray(9, 14)), PTS_BASE);
++  assert.deepEqual([...pes.subarray(14, 20)], [0, 0, 0, 1, 9, 0xf0], "access unit delimiter added");
++  assert.deepEqual(pes.subarray(20), IDR);
++  assert.deepEqual(
++    video.map((x) => x.cc),
++    video.map((_, i) => i),
++  );
++  const audio = p.filter((x) => x.pid === PID_AUDIO);
++  const apes = Buffer.concat(audio.map((x) => x.payload));
++  assert.equal(apes.readUInt16BE(4), apes.length - 6, "audio PES length");
++  // A second segment's PAT/PMT and video continue the counters.
++  const p2 = packets(Buffer.concat([w.start(), w.video({ body: P_FRAME, pts: PTS_BASE + 6000, keyframe: false })]));
++  assert.deepEqual([p2[0].cc, p2[1].cc, p2[2].cc], [1, 1, video.length]);
++  // Without sound the PMT has only the video stream.
++  const silent = packets(createTsWriter({ audio: false }).start())[1].payload;
++  assert.equal(((silent[2] & 0x0f) << 8) | silent[3], 18);
++  assert.equal(createTsWriter({ audio: false }).audio({ body: adts(), pts: 0 }).length, 0);
++});
++
++test("adtsFrames reads each frame's length and duration", () => {
++  const f = adtsFrames(Buffer.concat([adts(10), adts(30)]));
++  assert.deepEqual(
++    f.map((x) => [x.offset, x.length, x.samples, x.rate]),
++    [
++      [0, 17, 1024, 16000],
++      [17, 37, 1024, 16000],
++    ],
++  );
++  assert.deepEqual(adtsFrames(Buffer.from([1, 2, 3])), []);
++});
++
++// ---------- the segmenter ----------
++
++/** Feed recording() frames (decoded: plain keyframes) to a segmenter. */
++function feed(seg, rec) {
++  for (const { ts, frame } of rec) {
++    if (frame.commandId === 1301) seg.audio({ body: frame.raw.subarray(16) });
++    else seg.video({ body: frame.raw[4] === 1 ? IDR : P_FRAME, ts, keyframe: frame.raw[4] === 1, fps: 15 });
++  }
++}
++
++test("segments start at keyframes a second apart, with exact durations and their first frame's recording time", () => {
++  const got = [];
++  const seg = createSegmenter({ onSegment: (s) => got.push(s) });
++  feed(seg, recording(T0, 5));
++  assert.deepEqual(
++    got.map((s) => [s.n, s.durMs, s.pdtMs - T0, s.startMs]),
++    [0, 1, 2, 3].map((i) => [i, 1000, i * 1000, i * 1000]),
++  );
++  assert.equal(seg.targetS, 2);
++  seg.finish(); // the last, unfinished one is written at the end
++  assert.equal(got.length, 5);
++  assert.equal(Math.round(got[4].durMs), 1000);
++  // The first video PES of a segment carries the PTS of its media time.
++  const v = packets(got[2].data).filter((x) => x.pid === PID_VIDEO);
++  assert.equal(readPts(v[0].payload.subarray(9, 14)), PTS_BASE + 2000 * 90);
++  assert.ok(
++    packets(got[0].data).some((x) => x.pid === PID_AUDIO),
++    "audio",
++  );
++});
++
++test("a gap in the recording starts a segment and is closed up; 4x is written to play 4x by itself", () => {
++  const got = [];
++  const seg = createSegmenter({ onSegment: (s) => got.push(s) });
++  feed(seg, [...recording(T0, 2), ...recording(T0 + 600_000, 2)]); // ten minutes not recorded
++  seg.finish();
++  assert.deepEqual(
++    got.map((s) => s.pdtMs - T0),
++    [0, 1000, 600_000, 601_000],
++  );
++  assert.equal(Math.round(got[1].durMs), 1000, "the gap is one frame long in media time");
++  assert.equal(Math.round(got[2].startMs), 2000);
++  // Longer after a gap (the media clock is then off whole milliseconds by a fraction): still a segment a second.
++  const long = [];
++  const segL = createSegmenter({ onSegment: (s) => long.push(s) });
++  feed(segL, [...recording(T0, 3), ...recording(T0 + 600_000 + 7, 30)]);
++  assert.deepEqual([...new Set(long.map((s) => Math.round(s.durMs)))], [1000]);
++
++  const fast = [];
++  const seg4 = createSegmenter({ speed: 4, onSegment: (s) => fast.push(s) });
++  feed(seg4, recording(T0, 12));
++  assert.deepEqual(
++    fast.map((s) => [s.durMs, s.pdtMs - T0]),
++    [
++      [1000, 0],
++      [1000, 4000],
++    ],
++    "a segment holds 4 s of the recording, cut at the first keyframe a media second in",
++  );
++  assert.ok(!packets(fast[0].data).some((x) => x.pid === PID_AUDIO), "no sound at 4x");
++});
++
++test("a new piece joins the last without a seam: the unfinished segment is dropped and written again", () => {
++  const all = recording(T0, 6);
++  const whole = [];
++  const one = createSegmenter({ onSegment: (s) => whole.push(s) });
++  feed(one, all);
++  const got = [];
++  const seg = createSegmenter({ onSegment: (s) => got.push(s) });
++  feed(
++    seg,
++    all.slice(
++      0,
++      all.findIndex((x) => x.ts >= T0 + 2500),
++    ),
++  ); // stopped 2.5 s in
++  seg.endPiece();
++  assert.equal(seg.resumeTs, T0 + 2000, "from the keyframe of the segment it hadn't finished");
++  feed(
++    seg,
++    all.filter((x) => x.ts >= T0 + 1000),
++  ); // the camera starts a keyframe earlier: dropped
++  assert.deepEqual(
++    got.map((s) => [s.n, s.durMs, s.pdtMs, s.startMs]),
++    whole.map((s) => [s.n, s.durMs, s.pdtMs, s.startMs]),
++  );
++  assert.deepEqual(
++    got.map((s) => s.data.length),
++    whole.map((s) => s.data.length),
++  );
++});
++
++test("the first segment sets the target duration from the keyframe interval; a segment without a keyframe in time is cut", () => {
++  const got = [];
++  const seg = createSegmenter({ onSegment: (s) => got.push(s) });
++  const rec = [];
++  for (let i = 0; i < 15 * 12; i++) {
++    const ts = T0 + Math.round((i * 1000) / 15);
++    // keyframes 3 s apart, then none for 6 s
++    rec.push({ ts, frame: videoFrame(ts, { keyframe: i <= 90 && i % 45 === 0 }) });
++  }
++  feed(seg, rec);
++  seg.finish();
++  assert.equal(seg.targetS, 3);
++  assert.deepEqual(
++    got.slice(0, 2).map((s) => [s.durMs, s.independent]),
++    [
++      [3000, true],
++      [3000, true],
++    ],
++  );
++  assert.ok(got[2].durMs > 3000 && got[2].durMs <= 3467 && !got[3].independent, "cut within target + 0.4 s");
++  const text = playlistText({ segments: got, targetS: seg.targetS });
++  for (const s of parsePlaylist(text)) assert.ok(Math.round(s.dur) <= 3, `EXTINF ${s.dur} rounds within the target`);
++});
++
++test("playlistText: an EVENT playlist that starts at its beginning, a date per segment, ENDLIST with the reason", () => {
++  const segments = [
++    { n: 0, durMs: 1000, pdtMs: T0, startMs: 0 },
++    { n: 1, durMs: 1066.7, pdtMs: T0 + 1000, startMs: 1000 },
++  ];
++  assert.equal(
++    playlistText({ segments, targetS: 2 }),
++    [
++      "#EXTM3U",
++      "#EXT-X-VERSION:3",
++      "#EXT-X-TARGETDURATION:2",
++      "#EXT-X-MEDIA-SEQUENCE:0",
++      "#EXT-X-PLAYLIST-TYPE:EVENT",
++      "#EXT-X-START:TIME-OFFSET=0",
++      `#EXT-X-PROGRAM-DATE-TIME:${new Date(T0).toISOString()}`,
++      "#EXTINF:1.000,",
++      "0.ts",
++      `#EXT-X-PROGRAM-DATE-TIME:${new Date(T0 + 1000).toISOString()}`,
++      "#EXTINF:1.067,",
++      "1.ts",
++      "",
++    ].join("\n"),
++  );
++  assert.match(
++    playlistText({ segments, targetS: 2, ended: true, reason: "preempted" }),
++    /# eufy-ended: preempted\n#EXT-X-ENDLIST\n$/,
++  );
++});
++
++// ---------- the routes ----------
++
++test("/hls: the start answers with the first frame's time; the playlist and segments follow; stop ends it", async () => {
++  const cam = recordingCamera(recording(T0, 120));
++  const t = await setup(cam);
++  try {
++    const r = await request(t, "POST", `/hls/${SN}?start=${T0 / 1000 + 3}&speed=1`);
++    assert.equal(r.status, 200, r.body.toString());
++    const { id, start, speed, target } = json(r);
++    assert.match(id, /^[a-f0-9]{16}$/);
++    assert.deepEqual([start, speed, target], [T0 + 3000, 1, 2]);
++    assert.equal(starts(cam)[0].begin_time, T0 / 1000 + 3);
++    const pl = await request(t, "GET", `/hls/${SN}/${id}/index.m3u8`);
++    assert.equal(pl.headers["content-type"], "application/vnd.apple.mpegurl");
++    assert.equal(pl.headers["cache-control"], "no-cache");
++    const text = pl.body.toString();
++    assert.match(text, /#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-START:TIME-OFFSET=0\n/);
++    assert.doesNotMatch(text, /ENDLIST/);
++    const segs = parsePlaylist(text);
++    assert.deepEqual(segs[0], { uri: "0.ts", dur: 1, pdt: T0 + 3000 });
++    const s0 = await request(t, "GET", `/hls/${SN}/${id}/0.ts`);
++    assert.equal(s0.status, 200);
++    assert.equal(s0.headers["content-type"], "video/mp2t");
++    assert.equal(s0.body[0], 0x47);
++    assert.equal(s0.body.length % 188, 0);
++    const part = await request(t, "GET", `/hls/${SN}/${id}/0.ts`.replace("0.ts", "0.ts"));
++    assert.equal(part.body.length, s0.body.length);
++    assert.equal((await request(t, "GET", `/hls/${SN}/${id}/999.ts`)).status, 404);
++    assert.equal((await request(t, "GET", `/hls/${SN}/0123456789abcdef/index.m3u8`)).status, 404);
++
++    const dir = path.join(t.dir, "hls", id);
++    assert.ok(fs.existsSync(dir));
++    const stop = await request(t, "POST", `/hls/${SN}/${id}/stop`);
++    assert.equal(stop.status, 200);
++    await until(
++      "the camera playback to stop",
++      () => stops(cam).length >= starts(cam).length && !t.ctx.playbackSlots.holder(SN),
++    );
++    await until("the files to go", () => !fs.existsSync(dir));
++    assert.equal((await request(t, "GET", `/hls/${SN}/${id}/index.m3u8`)).status, 404);
++  } finally {
++    await t.close();
++  }
++});
++
++test("/hls: the camera stops once enough is ahead of the viewer, and plays again (a lock per piece) as it catches up", async () => {
++  const cam = recordingCamera(recording(T0, 600));
++  const t = await setup(cam, { aheadMs: 6000, resumeMs: 3000 });
++  try {
++    const { id } = json(await request(t, "POST", `/hls/${SN}?start=${T0 / 1000}`));
++    await until("the first piece to stop", () => stops(cam).length >= 1);
++    await sleep(100);
++    let segs = parsePlaylist((await request(t, "GET", `/hls/${SN}/${id}/index.m3u8`)).body.toString());
++    assert.ok(segs.length >= 6 && segs.length <= 8, `about 6 s ahead: ${segs.length} segments`);
++    assert.equal(starts(cam).length, 1, "no new piece while the viewer hasn't caught up");
++    // The viewer plays on: it asks for segments near the end; the viewer's time since its first ask bounds it.
++    for (const s of segs) await request(t, "GET", `/hls/${SN}/${id}/${s.uri}`);
++    await until("a second piece", () => starts(cam).length === 2, 5000);
++    const resumed = starts(cam)[1].begin_time;
++    assert.ok(resumed * 1000 >= T0 + 5000 && resumed * 1000 <= T0 + 8000, `resumed at ${resumed * 1000 - T0} ms`);
++    await until("the second piece to stop", () => stops(cam).length >= 2, 5000);
++    segs = parsePlaylist((await request(t, "GET", `/hls/${SN}/${id}/index.m3u8`)).body.toString());
++    // seamless: each segment's date follows the one before by its duration, no segment twice
++    for (let i = 1; i < segs.length; i++)
++      assert.equal(segs[i].pdt - segs[i - 1].pdt, Math.round(segs[i - 1].dur * 1000), `segment ${i}`);
++    assert.ok(t.locks >= 2, "one DB lock per piece");
++    assert.ok(t.maxHeld < 3000 + 500, `a lock held at most one piece (${t.maxHeld} ms)`);
++  } finally {
++    await t.close();
++  }
++});
++
++test("/hls: the playlist shows segments at real time plus a lead; the rest waits in the bridge", async () => {
++  const cam = recordingCamera(recording(T0, 600));
++  const t = await setup(cam, { aheadMs: 10_000, publishLeadMs: 2000 });
++  try {
++    const { id } = json(await request(t, "POST", `/hls/${SN}?start=${T0 / 1000}`));
++    await until("the first piece to stop", () => stops(cam).length >= 1);
++    const shown = () =>
++      request(t, "GET", `/hls/${SN}/${id}/index.m3u8`).then((r) => parsePlaylist(r.body.toString()).length);
++    const first = await shown();
++    assert.ok(first >= 2 && first <= 4, `about 2 s past the start: ${first} of 10`);
++    await sleep(1100);
++    assert.equal(await shown(), first + 1, "a second later, a segment more");
++    assert.ok(t.ctx.playbackStreams.get(id).segments.length >= 10);
++  } finally {
++    await t.close();
++  }
++});
++
++test("/hls: a later stream preempts the running one: its camera playback stops first, its playlist ends", async () => {
++  const cam = recordingCamera(recording(T0, 600));
++  const t = await setup(cam, { aheadMs: 600_000 }); // the first one keeps the camera running
++  try {
++    const a = json(await request(t, "POST", `/hls/${SN}?start=${T0 / 1000}`));
++    const b = await request(t, "POST", `/hls/${SN}?start=${T0 / 1000 + 300}`);
++    assert.equal(b.status, 200);
++    assert.deepEqual(
++      cam.sent.map((d) => d.cmd),
++      [0, 3, 0],
++      "stop before the new start",
++    );
++    assert.equal(json(b).start, T0 + 300_000);
++    const text = (await request(t, "GET", `/hls/${SN}/${a.id}/index.m3u8`)).body.toString();
++    assert.match(text, /# eufy-ended: preempted\n#EXT-X-ENDLIST\n$/);
++    assert.equal(t.ctx.playbackSlots.holder(SN).kind, "stream");
++    assert.equal(t.ctx.playbackSlots.holder(SN).key, json(b).id);
++    // A clip takes the camera from a stream too (/playback preempts): the stream's playlist ends "preempted".
++    assert.equal((await request(t, "GET", `/playback/${SN}?start=${T0 / 1000}&seconds=5`)).status, 200);
++    const textB = (await request(t, "GET", `/hls/${SN}/${json(b).id}/index.m3u8`)).body.toString();
++    assert.match(textB, /# eufy-ended: preempted\n#EXT-X-ENDLIST\n$/);
++  } finally {
++    await t.close();
++  }
++});
++
++test("/hls: nothing recorded after the start → 504 nothing; the doorbell is unsupported; bad requests are 400", async () => {
++  const cam = recordingCamera(recording(T0, 10));
++  const t = await setup(cam);
++  try {
++    const r = await request(t, "POST", `/hls/${SN}?start=${T0 / 1000 + 3600}`);
++    assert.equal(r.status, 504);
++    assert.equal(json(r).reason, "nothing");
++    assert.ok(stops(cam).length >= 1, "the stop is still sent");
++    await until("nothing left behind", () => fs.readdirSync(path.join(t.dir, "hls")).length === 0);
++    assert.equal(t.ctx.playbackSlots.holder(SN), undefined);
++    const door = await request(t, "POST", `/hls/${DOORBELL}?start=${T0 / 1000}`);
++    assert.deepEqual([door.status, json(door).error], [404, "unsupported"]);
++    assert.equal((await request(t, "POST", `/hls/${SN}?start=abc`)).status, 400);
++    assert.equal((await request(t, "POST", `/hls/${SN}?start=${T0 / 1000}&speed=2`)).status, 400);
++    assert.equal((await request(t, "GET", `/hls/${SN}?start=${T0 / 1000}`)).status, 405);
++  } finally {
++    await t.close();
++  }
++});
++
++test("/hls: the end of the recording ends the playlist; a viewer that went away stops the stream", async () => {
++  const cam = recordingCamera(recording(T0, 4));
++  const t = await setup(cam, { viewerIdleMs: 300, firstRequestMs: 300 });
++  try {
++    const { id } = json(await request(t, "POST", `/hls/${SN}?start=${T0 / 1000}`));
++    await until("the end", () => t.logs.some((l) => l.includes("ended (end)")), 3000);
++    const text = (await request(t, "GET", `/hls/${SN}/${id}/index.m3u8`)).body.toString();
++    assert.match(text, /# eufy-ended: end\n#EXT-X-ENDLIST\n$/);
++    const segs = parsePlaylist(text);
++    assert.equal(segs.length, 4, "the last, short segment too");
++    assert.equal(Math.round(segs.reduce((a, s) => a + s.dur, 0)), 4);
++    // nobody asks any more → removed
++    await until("the stream to go", () => !t.ctx.playbackStreams.has(id), 3000);
++    await until("its files to go", () => fs.readdirSync(path.join(t.dir, "hls")).length === 0);
++
++    // A stream that's never asked for stops on its own, camera playback included.
++    const cam2 = recordingCamera(recording(T0, 600));
++    const t2 = await setup(cam2, { aheadMs: 600_000, firstRequestMs: 200 });
++    try {
++      const b = json(await request(t2, "POST", `/hls/${SN}?start=${T0 / 1000}`));
++      await until("the idle stream to go", () => !t2.ctx.playbackStreams.has(b.id), 3000);
++      await until("its camera playback to stop", () => stops(cam2).length === 1 && !t2.ctx.playbackSlots.holder(SN));
++    } finally {
++      await t2.close();
++    }
++  } finally {
++    await t.close();
++  }
++});

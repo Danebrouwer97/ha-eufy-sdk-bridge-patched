@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.0-audio.5
+
+- Faster playback of the indoor camera's continuous recording, and range downloads. Five patches (0006–0010):
+  - **One camera playback at a time, with preemption** (`src/continuous.mjs`): every user of the camera's playback (a
+    clip, a stream, an export) claims a per-camera slot. A newer one can take it: the running playback is stopped
+    (6001 cmd 3) and the bridge waits until the camera's trailing frames have stopped before the next starts. The
+    settle is measured from those frames and logged; `PLAYBACK_SETTLE_QUIET_MS` / `PLAYBACK_SETTLE_MAX_MS` tune it
+    (300 / 2000 ms).
+  - **`/playback`: a newer clip takes the camera** instead of answering 409 (a jump no longer waits for the minute
+    being fetched ahead), and gets what is left of the cancelled playback's DB-lock turn. A cancelled clip answers
+    409 `{cancelled: true}`.
+  - **`/export`: a range as one mp4, made by a job** (`src/playback-export.mjs`). `POST /export/<serial>?start&end`
+    (at most 30 minutes), `GET /export/<id>`, `GET /export/<id>/file`, `DELETE /export/<id>`. Played in pieces of at
+    most 90 s, joined on keyframes without a re-encode; an export never takes the camera from a clip or stream and
+    waits while one plays.
+  - **`/hls`: the continuous recording as a growing HLS playlist** that plays from its first frames
+    (`src/playback-stream.mjs`, `src/mpegts.mjs`, MPEG-TS written by the bridge itself, no ffmpeg).
+    `POST /hls/<serial>?start&speed`, then `index.m3u8` and its segments, `POST …/stop`. The camera plays in pieces
+    of at most 20 s and stops once a minute is buffered ahead.
+  - **Who gets the camera** (0010): a clip takes it from a clip, a stream or an export; a stream from all but an
+    event download; an event download from all (it now claims the slot too, so an export can't start a piece while
+    it runs); an export from none. A stream waiting between pieces gives the camera up at once, and only segment
+    requests count as watching, so a paused player no longer holds the camera (its stream ends "idle"). The DB lock
+    is held at most `hardMs` including the settle, and bridge shutdown stops every playback, not only streams.
+  - Still only read requests: every 6000/6001 goes through the request check. 478 bridge tests pass.
+
 ## 0.9.0-audio.4
 
 - Pan and tilt work again on the Indoor Cam C220 (T8W11). eufy-sdk 0.6.0 waits up to 30 s for the camera to

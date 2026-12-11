@@ -95,7 +95,7 @@ fi
 echo "::group::Build the app image on $IMAGE:$official"
 docker build --pull --build-arg "BUILD_FROM=$IMAGE:$official" -t eufy-sdk-bridge-patched:test "$APP"
 docker run --rm --entrypoint sh eufy-sdk-bridge-patched:test -c \
-  'test -f /app/src/talkback-route.mjs && test -f /app/src/station-events.mjs && grep -q talkAllow /app/src/config.mjs && grep -q station-events /app/server.mjs && grep -q unknown_1131 /app/src/device-view.mjs && test -f /app/src/continuous.mjs && grep -q createContinuous /app/server.mjs && test -f /app/src/ptz-direct.mjs && grep -q sendDirectPtz /app/src/ws-server.mjs'
+  'test -f /app/src/talkback-route.mjs && test -f /app/src/station-events.mjs && grep -q talkAllow /app/src/config.mjs && grep -q station-events /app/server.mjs && grep -q unknown_1131 /app/src/device-view.mjs && test -f /app/src/continuous.mjs && grep -q createContinuous /app/server.mjs && test -f /app/src/ptz-direct.mjs && grep -q sendDirectPtz /app/src/ws-server.mjs && test -f /app/src/playback-export.mjs && grep -q createExports /app/server.mjs && test -f /app/src/playback-stream.mjs && test -f /app/src/mpegts.mjs && grep -q createPlaybackStreams /app/server.mjs && grep -q createPlaybackSlots /app/src/continuous.mjs && grep -q claimForDownload /app/src/station-events.mjs'
 echo "::endgroup::"
 
 out status "$([ "$MODE" = check ] && echo updated || echo verified)"
