@@ -1,0 +1,260 @@
+From 8e98a23d649fb870bb078fce29c78c99b88d69b7 Mon Sep 17 00:00:00 2001
+From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 16:28:52 +0000
+Subject: [PATCH 5/5] Pan and tilt for a camera that turns but never answers
+ the write
+
+eufy-sdk sends a rotate (1700 commandType 6030) as an answered write: it waits
+up to 30 s for the camera's result code, and runs writes sharing a camera,
+channel and command id one at a time. The Indoor Cam C220 (T8W11) turns and
+streams its position back (ptzNotify) but sends no result code, so every tap
+failed after 30 s ("did not answer command 1700"), Home Assistant gave up
+after 15 s, and each further tap waited behind the one before.
+
+For those models device.action sends left/right/up/down straight on the
+session the SDK would use, with the seal it would pick (level-2 with the key,
+level-1 without), on the live stream's session while one runs, and doesn't
+wait. Other models, presets and a camera without a connected session keep
+the SDK path.
+---
+ src/ptz-direct.mjs       |  62 ++++++++++++++++++
+ src/ws-server.mjs        |  10 +++
+ test/ptz-direct.test.mjs | 132 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 204 insertions(+)
+ create mode 100644 src/ptz-direct.mjs
+ create mode 100644 test/ptz-direct.test.mjs
+
+diff --git a/src/ptz-direct.mjs b/src/ptz-direct.mjs
+new file mode 100644
+index 0000000..9b10c40
+--- /dev/null
++++ b/src/ptz-direct.mjs
+@@ -0,0 +1,62 @@
++// Pan and tilt for a camera that turns but never answers the write.
++//
++// The SDK sends a rotate (1700 commandType 6030) as an answered write: it waits up to 30 s for the camera's
++// result code under 1700, and runs writes sharing a camera, channel and command id one at a time. The Indoor
++// Cam C220 (T8W11) turns, and streams its position back as 1700 frames (the SDK's `ptzNotify`), but sends no
++// result code. So every tap failed after 30 s ("did not answer command 1700"), Home Assistant gave up after
++// 15 s, and each further tap waited behind the one before: 30, 51, 69, 90, 117 s on 2026-12-11.
++//
++// For those models a direction goes out here instead, on the same session and with the same seal the SDK would
++// pick (level-2 when the session holds the key, level-1 otherwise), and is not waited for. A camera that is
++// streaming takes it on the stream's own session, as ws-server does for the SDK path. Without a connected
++// session it answers false and the SDK path runs (it opens one).
++const CMD_CONTROL_PAYLOAD = 1700;
++const PTZ_ROTATE = 6030;
++const DIRECTIONS = { left: 1, right: 2, up: 3, down: 4 }; // the SDK's PTZ_ROTATE table
++const UNANSWERED_MODELS = /^T8W11/; // Indoor Cam C220 family: turns, never answers the write
++
++/** The rotate request for `direction` ({commandType, data}), or undefined for anything else. */
++export function rotateRequest(direction, zoom = 1) {
++  const rotate = DIRECTIONS[direction];
++  if (!rotate) return undefined;
++  return {
++    commandType: PTZ_ROTATE,
++    data: { cmd_type: 1, rotate_type: rotate, zoom: Number.isFinite(zoom) ? zoom : 1 },
++  };
++}
++
++/** Whether a device takes its pan/tilt directions here: a model that turns without answering. */
++export function unansweredPtz(info) {
++  return UNANSWERED_MODELS.test(String(info?.model ?? info?.raw?.device_model ?? ""));
++}
++
++/**
++ * Send a direction to `sn` without waiting for an answer. `liveClient` is the client of a /stream live for the
++ * camera, or null. Answers true when it was sent, false when this path doesn't apply (the caller then uses the
++ * SDK).
++ */
++export async function sendDirectPtz({ eufy, liveClient }, sn, action, args = []) {
++  const request = rotateRequest(action, typeof args[0] === "number" ? args[0] : 1);
++  if (!request) return false;
++  const info = (await eufy.getDevices?.())?.find((d) => d.sn === sn);
++  if (!info || !unansweredPtz(info)) return false;
++  const stationSn = info.stationSn ?? sn;
++  const channel = Number.isInteger(info.channel)
++    ? info.channel
++    : Number.isInteger(info.raw?.device_channel)
++      ? info.raw.device_channel
++      : 0;
++  const connected = (client) => {
++    const s = client?.getP2pSessions?.().get(stationSn);
++    return s?.isConnected ? s : undefined;
++  };
++  const session = connected(liveClient) ?? connected(eufy);
++  if (!session) return false;
++  const json = JSON.stringify(request);
++  if (session.hasLevel2Key && typeof session.sendRawLevel2 === "function") {
++    if (session.sendRawLevel2(json, channel, CMD_CONTROL_PAYLOAD) !== true) return false;
++  } else {
++    session.sendStringPayloadCommand(CMD_CONTROL_PAYLOAD, json, channel);
++  }
++  return true;
++}
+diff --git a/src/ws-server.mjs b/src/ws-server.mjs
+index 8f4abc3..0fe587f 100644
+--- a/src/ws-server.mjs
++++ b/src/ws-server.mjs
+@@ -8,6 +8,7 @@ import { SOLIX_CONTROLS, SOLIX_DISABLED } from "./solix.mjs";
+ import { redactSecrets } from "./redact.mjs";
+ import { cameraViews, cameraView, validView } from "./camera-views.mjs";
+ import { takeScreenshot } from "./screenshot.mjs";
++import { rotateRequest, sendDirectPtz } from "./ptz-direct.mjs";
+ 
+ // Commands that require an authenticated eufy session — gated in one place before dispatch. (auth.* and
+ // solix.* run before this gate, so a client can drive 2FA/captcha and Solix while eufy is still pending.)
+@@ -187,6 +188,15 @@ export function createWsServer(ctx, httpServer) {
+           const dev = await eufy.getDevice(msg.sn);
+           // Capability surfaces that expose actions. Add more accessors here as needed.
+           const ptz = dev.ptz?.();
++          // Pan/tilt on a camera that turns but never answers the write goes out unanswered (ptz-direct.mjs):
++          // through the SDK each tap failed after 30 s and queued the next behind it.
++          if (!action.includes(".") && rotateRequest(action) && typeof ptz?.[action] === "function") {
++            const t0 = Date.now();
++            if (await sendDirectPtz({ eufy, liveClient: await liveClientFor(msg.sn) }, msg.sn, action, args)) {
++              dbg(`device.action ${action} sn=${msg.sn} sent unanswered (${Date.now() - t0}ms)`);
++              return reply({ result: null });
++            }
++          }
+           const surfaces = [
+             dev.smartLight?.(),
+             dev.camera?.(),
+diff --git a/test/ptz-direct.test.mjs b/test/ptz-direct.test.mjs
+new file mode 100644
+index 0000000..edb8310
+--- /dev/null
++++ b/test/ptz-direct.test.mjs
+@@ -0,0 +1,132 @@
++// Pan/tilt on a camera that turns but never answers the write (ptz-direct.mjs): sent straight on the session the
++// SDK would use, with its seal, and not waited for. Other models, other actions and a camera without a connected
++// session keep the SDK path.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import http from "node:http";
++
++import { createWsServer } from "../src/ws-server.mjs";
++import { createState } from "../src/state.mjs";
++import { rotateRequest, sendDirectPtz, unansweredPtz } from "../src/ptz-direct.mjs";
++
++const SN = "T8W11T0000000000";
++
++function session({ level2 = false, connected = true } = {}) {
++  const sent = [];
++  return {
++    sent,
++    isConnected: connected,
++    hasLevel2Key: level2,
++    sendRawLevel2: (json, channel, cmd) => (sent.push({ level: 2, json: JSON.parse(json), channel, cmd }), true),
++    sendStringPayloadCommand: (cmd, json, channel) =>
++      void sent.push({ level: 1, json: JSON.parse(json), channel, cmd }),
++  };
++}
++
++function setup({ model = "T8W11C", s = session(), streaming = null } = {}) {
++  const calls = [];
++  const state = createState();
++  state.flags.ready = true;
++  const sessions = new Map([[SN, s]]);
++  if (streaming) {
++    const client = { getP2pSessions: () => new Map([[SN, streaming]]), getDevice: async () => ({ ptz: () => ({}) }) };
++    state.activeStreams.set(SN, { lease: Promise.resolve(client) });
++  }
++  const ptz = {
++    left: async () => void calls.push("sdk:left"),
++    up: async () => void calls.push("sdk:up"),
++    preset: () => ({ goto: async (i) => void calls.push(`sdk:preset.goto(${i})`) }),
++  };
++  const ctx = {
++    cfg: {},
++    eufy: {
++      getDevice: async () => ({ ptz: () => ptz }),
++      getDevices: async () => [{ sn: SN, model, stationSn: SN, channel: 0 }],
++      getP2pSessions: () => sessions,
++    },
++    state,
++    SCHEMA_VERSION: 1,
++    DEBUG: false,
++    dbg: () => {},
++    authStatus: () => ({ state: "ok" }),
++  };
++  const server = http.createServer();
++  Object.assign(ctx, createWsServer(ctx, server));
++  const call = async (action, args = []) => {
++    const out = [];
++    await ctx.handleMessage(
++      { readyState: 1, OPEN: 1, send: (x) => out.push(JSON.parse(x)) },
++      Buffer.from(JSON.stringify({ id: 1, cmd: "device.action", sn: SN, action, args })),
++    );
++    return out[0];
++  };
++  return { calls, call, s, close: () => server.close() };
++}
++
++test("the rotate request matches the SDK's (cmd_type 1, rotate_type left 1 right 2 up 3 down 4, zoom 1)", () => {
++  assert.deepEqual(rotateRequest("left"), { commandType: 6030, data: { cmd_type: 1, rotate_type: 1, zoom: 1 } });
++  assert.deepEqual(rotateRequest("down", 2).data, { cmd_type: 1, rotate_type: 4, zoom: 2 });
++  assert.equal(rotateRequest("preset"), undefined);
++  assert.equal(unansweredPtz({ model: "T8W11C" }), true);
++  assert.equal(unansweredPtz({ model: "T8410" }), false);
++});
++
++test("a C220 direction goes out at once on the camera's session, level-1 without a key, and isn't waited for", async () => {
++  const t = setup();
++  try {
++    const r = await t.call("left");
++    assert.equal(r.ok, true);
++    assert.deepEqual(t.s.sent, [
++      { level: 1, cmd: 1700, channel: 0, json: { commandType: 6030, data: { cmd_type: 1, rotate_type: 1, zoom: 1 } } },
++    ]);
++    assert.deepEqual(t.calls, []); // not through the SDK's answered write
++  } finally {
++    t.close();
++  }
++});
++
++test("with the level-2 key it goes level-2, as the SDK would seal it", async () => {
++  const t = setup({ s: session({ level2: true }) });
++  try {
++    assert.equal((await t.call("up")).ok, true);
++    assert.deepEqual(
++      t.s.sent.map((x) => [x.level, x.cmd, x.json.data.rotate_type]),
++      [[2, 1700, 3]],
++    );
++  } finally {
++    t.close();
++  }
++});
++
++test("a streaming camera takes it on the stream's session", async () => {
++  const live = session();
++  const t = setup({ streaming: live });
++  try {
++    assert.equal((await t.call("left")).ok, true);
++    assert.equal(live.sent.length, 1);
++    assert.equal(t.s.sent.length, 0);
++  } finally {
++    t.close();
++  }
++});
++
++test("other models, presets and a camera without a connected session keep the SDK path", async () => {
++  for (const [opts, action, want] of [
++    [{ model: "T8410" }, "left", "sdk:left"],
++    [{}, "preset.goto", "sdk:preset.goto(1)"],
++    [{ s: session({ connected: false }) }, "up", "sdk:up"],
++  ]) {
++    const t = setup(opts);
++    try {
++      assert.equal((await t.call(action, action === "preset.goto" ? [1] : [])).ok, true);
++      assert.deepEqual(t.calls, [want]);
++      assert.equal(t.s.sent.length, 0);
++    } finally {
++      t.close();
++    }
++  }
++});
++
++test("sendDirectPtz answers false for a device it doesn't know", async () => {
++  assert.equal(await sendDirectPtz({ eufy: { getDevices: async () => [] }, liveClient: null }, SN, "left"), false);
++});

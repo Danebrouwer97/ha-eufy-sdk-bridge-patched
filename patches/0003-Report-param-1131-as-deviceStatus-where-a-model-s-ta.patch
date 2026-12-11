@@ -1,7 +1,7 @@
-From d036d48079c6e71afc72be0acc7dc795b8c20e15 Mon Sep 17 00:00:00 2001
+From 5891d1cb7c3db418b60e5e5cd53b327b4653ae65 Mon Sep 17 00:00:00 2001
 From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 15:21:26 +0000
-Subject: [PATCH 3/3] Report param 1131 as deviceStatus where a model's table
+Subject: [PATCH 3/5] Report param 1131 as deviceStatus where a model's table
  leaves it unnamed
 
 eufy-sdk 0.6.0 reads a device's params through its model's own table. The

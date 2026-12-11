@@ -1,7 +1,7 @@
-From 9492df40398a2666fa23ea3b2b865097be83e6ac Mon Sep 17 00:00:00 2001
+From a9c01bd1268c8b055355be1bab9691cb93b6194a Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 14:06:44 +0000
-Subject: [PATCH 4/4] Indoor camera recordings: events, continuous timeline,
+Subject: [PATCH 4/5] Indoor camera recordings: events, continuous timeline,
  playback, status
 
 A standalone indoor camera (Indoor Cam C220, T8W11) is its own station

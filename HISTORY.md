@@ -2,6 +2,9 @@
 
 What changed and when. Newest first; the details are in `git log`.
 
+- **2026-12-11** 0.9.0-audio.4: a fifth patch makes pan and tilt work on the indoor camera (T8W11) again. It turns
+  but never answers eufy-sdk's answered write, so each tap failed after 30 s and queued the next; its directions now
+  go out unanswered.
 - **2026-12-11** 0.9.0-audio.3: a fourth patch for the standalone indoor camera (T8W11). Its event recordings are
   listed (read level-2, a day at a time) and play, every event gets `tags`, and three new routes read its continuous
   recording: `/timeline`, `/playback` and `/recording-status`. Tested on synthetic fixtures; the request shapes were

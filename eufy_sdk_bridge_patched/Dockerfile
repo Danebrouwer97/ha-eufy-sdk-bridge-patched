@@ -9,7 +9,7 @@ COPY runtime.patch /tmp/
 RUN apk add --no-cache --virtual .patch-deps patch \
  && cd /app \
  && patch -p1 --forward --no-backup-if-mismatch < /tmp/runtime.patch \
- && for f in server.mjs src/config.mjs src/http-routes.mjs src/talkback-route.mjs src/station-events.mjs src/device-view.mjs src/continuous.mjs; do node --check "$f"; done \
+ && for f in server.mjs src/config.mjs src/http-routes.mjs src/talkback-route.mjs src/station-events.mjs src/device-view.mjs src/continuous.mjs src/ws-server.mjs src/ptz-direct.mjs; do node --check "$f"; done \
  && apk del .patch-deps \
  && rm /tmp/runtime.patch
 

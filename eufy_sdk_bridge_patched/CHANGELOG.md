@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-audio.4
+
+- Pan and tilt work again on the Indoor Cam C220 (T8W11). eufy-sdk 0.6.0 waits up to 30 s for the camera to
+  answer a rotate and runs them one at a time; this camera turns but never answers, so each tap failed after 30 s
+  ("did not answer command 1700") and the next one waited behind it. Its directions now go out straight on the
+  session the SDK would use, with the same seal, and aren't waited for (`src/ptz-direct.mjs`, fifth patch). Other
+  cameras and presets are unchanged. 439 bridge tests pass.
+
 ## 0.9.0-audio.3
 
 - The standalone indoor camera's recordings (Indoor Cam C220, T8W11; the camera is its own station). Fourth patch,
