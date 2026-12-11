@@ -65,7 +65,10 @@ git -C "$WORK/bridge" -c user.name=ci -c user.email=ci@localhost am --3way --kee
 echo "::endgroup::"
 
 echo "::group::Run the bridge's tests with the patch"
-(cd "$WORK/bridge" && npm ci --no-audit --no-fund && npm test)
+# Not all of the tests remove the temporary folders they make: they go in the work folder (emptied by every run).
+mkdir -p "$WORK/tmp"
+(cd "$WORK/bridge" && npm ci --no-audit --no-fund && TMPDIR="$WORK/tmp" npm test)
+rm -rf "$WORK/tmp"
 echo "::endgroup::"
 
 if [ "$MODE" = check ]; then
