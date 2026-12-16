@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.0-audio.6
+
+- **`/events` keeps answering while the station doesn't** (eleventh patch, `src/station-events.mjs`). A Chime T8020
+  holding a T8210 doorbell's events drops the records query for hours at a time; /events then answered 502 for each
+  10-minute backoff. The camera's last good list is now kept, and served while its station isn't connected, doesn't
+  answer or is in its backoff: `200 {events, at, stale: true}`, filtered to the days and count asked. A fresh answer
+  is `{events, at, stale: false}`; `at` is when the station answered (epoch ms). Lists older than 24 h
+  (`EVENTS_STALE_MAX_MS`) aren't served, and without one the 502 stays.
+- The plaintext records query is asked five times, 3 s apart (was three): at most 15 s in the DB lock, as long as
+  the encrypted read's own timeout, so an /events that falls back stays near 30 s. 480 bridge tests pass.
+
 ## 0.9.0-audio.5
 
 - Faster playback of the indoor camera's continuous recording, and range downloads. Five patches (0006–0010):

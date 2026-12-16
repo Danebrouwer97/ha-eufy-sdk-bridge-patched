@@ -1095,7 +1095,7 @@ index a15180b..791b4ed 100644
    }
  
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index 653f20b..5ba06e1 100644
+index 653f20b..b2cde81 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
 @@ -10,6 +10,7 @@ import { liveFeedOpener } from "./live-feed.mjs";
@@ -1147,7 +1147,7 @@ index 653f20b..5ba06e1 100644
  
    /** The persisted image when it was written after `since` and differs from `jpeg`, else undefined. */
    async function diskCopyNewerThan(file, since, jpeg) {
-@@ -456,6 +484,117 @@ export function createHttpHandler(ctx) {
+@@ -456,6 +484,122 @@ export function createHttpHandler(ctx) {
        }
      }
  
@@ -1157,7 +1157,12 @@ index 653f20b..5ba06e1 100644
 +        days: Number(url.searchParams.get("days")) || 7,
 +        count: Number(url.searchParams.get("count")) || 50,
 +      })) ?? { status: 404, error: "events unavailable" };
-+      return json(res, r.status, r.status === 200 ? { events: r.events } : { error: r.error });
++      // `at`: when the station answered this list; `stale`: it didn't answer now, so this is its last good list.
++      return json(
++        res,
++        r.status,
++        r.status === 200 ? { events: r.events, at: r.at, stale: r.stale === true } : { error: r.error },
++      );
 +    }
 +    if (kind === "event-thumb" && sn) {
 +      const r = (await ctx.eventThumb?.(sn, url.pathname.split("/")[3])) ?? {
@@ -1265,7 +1270,7 @@ index 653f20b..5ba06e1 100644
      // The recording a HomeBase 2 stored for this camera's latest detection, as an mp4 (see clip.mjs).
      if (kind === "clip" && sn) {
        const clip = (await ctx.clipFor?.(sn)) ?? { status: 404, error: "clips unavailable" };
-@@ -744,6 +883,21 @@ export function createHttpHandler(ctx) {
+@@ -744,6 +888,21 @@ export function createHttpHandler(ctx) {
        }
      }
  
@@ -2537,10 +2542,10 @@ index 0000000..9b10c40
 +}
 diff --git a/src/station-events.mjs b/src/station-events.mjs
 new file mode 100644
-index 0000000..d3fd1b5
+index 0000000..7601e8a
 --- /dev/null
 +++ b/src/station-events.mjs
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,694 @@
 +// /events/<sn>, /event-thumb/<sn>/<recordId> and /event-video/<sn>/<recordId>: a camera's recorded events, each
 +// event's picture and its video. The list and pictures are read from
 +// the station's own database over P2P, the way the eufy app lists them. `history_record_info` is queried with
@@ -2554,6 +2559,9 @@ index 0000000..d3fd1b5
 +// the first 16 bytes of getImageKey(station serial, station p2p_did, code), the same derivation as the stored
 +// pictures (eufy-sdk issue #385; verified here on a Chime T8020 recording: clean 2048x1536 H.264 + AAC). No cipher
 +// key is involved, so this works for a shared account. A path no longer on the card answers -111.
++//
++// Stations drop many queries (a Chime T8020 for hours at a time), so the plaintext query is asked several times, and
++// while a station doesn't answer, /events serves the camera's last good list (at most a day old) with `stale: true`.
 +//
 +// Every station read goes through the warmup's DB lock (ctx.withDbLock), so it never overlaps the "Last event"
 +// refreshes, which share the session's one dbChunk/image stream.
@@ -2581,6 +2589,12 @@ index 0000000..d3fd1b5
 +const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 +const DAY_MS = 86_400_000;
 +const LIST_TTL_MS = Number(process.env.EVENTS_LIST_TTL_MS) || 30_000;
++// A camera's last good list is served (marked stale) while its station doesn't answer, up to this age.
++const STALE_MAX_MS = Number(process.env.EVENTS_STALE_MAX_MS) || 24 * 3_600_000;
++// The plaintext records query: asked up to CLEAR_TRIES times, CLEAR_WAIT_MS apart. 5 × 3 s holds the DB lock at
++// most 15 s, as long as the encrypted read's own timeout; both together stay near 30 s, inside the 60 s HA waits.
++const CLEAR_TRIES = 5;
++const CLEAR_WAIT_MS = 3_000;
 +const THUMB_KEEP = Number(process.env.EVENTS_THUMB_KEEP) || 300; // cached thumbnails kept per camera
 +const SN_RE = /^[A-Z0-9]{8,24}$/;
 +const VIDEO_KEEP = Number(process.env.EVENTS_VIDEO_KEEP) || 30; // cached event videos kept per camera
@@ -2653,8 +2667,9 @@ index 0000000..d3fd1b5
 +  };
 +  session.on("data", onData);
 +  try {
-+    // This camera drops some requests outright, so ask up to three times, 3 s apart.
-+    for (let attempt = 0; attempt < 3 && !reply; attempt++) {
++    // These stations drop many requests outright (a Chime T8020 for hours at a time), so ask several times. A late
++    // reply to an earlier ask still counts.
++    for (let attempt = 0; attempt < CLEAR_TRIES && !reply; attempt++) {
 +      session.queryDatabase("history_record_info", {
 +        accountId,
 +        channel,
@@ -2672,7 +2687,7 @@ index 0000000..d3fd1b5
 +          flag: 0,
 +        },
 +      });
-+      for (let i = 0; i < 15 && !reply; i++) await sleep(200);
++      for (let waited = 0; waited < CLEAR_WAIT_MS && !reply; waited += 200) await sleep(200);
 +    }
 +  } finally {
 +    session.off?.("data", onData);
@@ -2821,6 +2836,7 @@ index 0000000..d3fd1b5
 +  const { eufy, eventImageDir } = ctx;
 +  const thumbRoot = path.join(eventImageDir, "event-thumbs");
 +  const lists = new Map(); // `${sn}:${days}:${count}` -> { at, events }
++  const lastGood = new Map(); // sn -> { at, days, events }: the camera's last list its station answered
 +  const thumbPaths = new Map(); // sn -> Map(recordId -> path on the station's card)
 +  const videoPaths = new Map(); // sn -> Map(recordId -> recording path on the station's card)
 +  const downloads = new Map(); // stationSn -> promise chain: one download at a time per station
@@ -2901,18 +2917,39 @@ index 0000000..d3fd1b5
 +    return groups;
 +  }
 +
-+  /** The camera's events of the last `days` days, newest first: `{ status, events }` or `{ status, error }`. */
++  /**
++   * `failed` (a 502 or 503), or instead the camera's last good list while it is at most STALE_MAX_MS old: its
++   * events of the last `days` days (by date, as the station query asks; starts are "yyyy-MM-dd HH:mm:ss"), at most
++   * `count`, with `stale: true` and its `at`.
++   */
++  function staleOr(sn, days, count, failed) {
++    const good = lastGood.get(sn);
++    if (!good || Date.now() - good.at > STALE_MAX_MS) return failed;
++    const from = ymd(new Date(Date.now() - days * DAY_MS)).replace(/(\d{4})(\d\d)(\d\d)/, "$1-$2-$3");
++    const events = good.days > days ? good.events.filter((e) => String(e.start) >= from) : good.events;
++    return { status: 200, events: events.slice(0, count), at: good.at, stale: true };
++    return { status: 200, events, at: good.at, stale: true };
++  }
++
++  /**
++   * The camera's events of the last `days` days, newest first: `{ status, events, at }` (`at`: when the station
++   * answered them), `{ status, events, at, stale: true }` (its last good list, while the station doesn't answer)
++   * or `{ status, error }`.
++   */
 +  async function listEvents(sn, { days = 7, count = 50 } = {}) {
 +    if (!SN_RE.test(String(sn))) return { status: 400, error: "bad serial" };
 +    days = Math.max(1, Math.min(31, Math.trunc(days) || 7));
 +    count = Math.max(1, Math.min(100, Math.trunc(count) || 50));
 +    const key = `${sn}:${days}:${count}`;
 +    const cached = lists.get(key);
-+    if (cached && Date.now() - cached.at < LIST_TTL_MS) return { status: 200, events: cached.events };
++    if (cached && Date.now() - cached.at < LIST_TTL_MS) return { status: 200, events: cached.events, at: cached.at };
 +    const st = await stationFor(sn);
-+    if (!st.session) return st;
++    if (!st.session) return st.status === 503 ? staleOr(sn, days, count, st) : st;
 +    if ((silentUntil.get(st.stationSn) ?? 0) > Date.now()) {
-+      return { status: 502, error: "the station did not answer the recordings query (asking again later)" };
++      return staleOr(sn, days, count, {
++        status: 502,
++        error: "the station did not answer the recordings query (asking again later)",
++      });
 +    }
 +    let groups;
 +    if (st.indoor) {
@@ -2921,9 +2958,10 @@ index 0000000..d3fd1b5
 +      } catch (e) {
 +        // Only a camera without a level-2 key, or one this read isn't known to suit, tries the station query next.
 +        if (!e?.noLevel2 && /^T8W11/i.test(st.model)) {
-+          ctx.eventLog?.(`/events ${sn} → 502 ${e?.message ?? e}`);
 +          silentUntil.set(st.stationSn, Date.now() + SILENT_BACKOFF_MS);
-+          return { status: 502, error: "the camera did not answer the recordings query" };
++          const r = staleOr(sn, days, count, { status: 502, error: "the camera did not answer the recordings query" });
++          ctx.eventLog?.(`/events ${sn} → ${r.stale ? "200 stale" : r.status} ${e?.message ?? e}`);
++          return r;
 +        }
 +      }
 +    }
@@ -2942,9 +2980,12 @@ index 0000000..d3fd1b5
 +          groups = await lock(() => queryRecordsInTheClear(st.session, { ...range, channel: st.channel }));
 +          inTheClear.add(st.stationSn);
 +        } catch (e2) {
-+          ctx.eventLog?.(`/events ${sn} → 502 ${e?.message ?? e}; ${e2?.message ?? e2}`);
 +          silentUntil.set(st.stationSn, Date.now() + SILENT_BACKOFF_MS);
-+          return { status: 502, error: "the station did not answer the recordings query" };
++          const r = staleOr(sn, days, count, { status: 502, error: "the station did not answer the recordings query" });
++          ctx.eventLog?.(
++            `/events ${sn} → ${r.stale ? "200 stale" : r.status} ${e?.message ?? e}; ${e2?.message ?? e2}`,
++          );
++          return r;
 +        }
 +      }
 +    }
@@ -2975,8 +3016,10 @@ index 0000000..d3fd1b5
 +    }
 +    thumbPaths.set(sn, paths);
 +    videoPaths.set(sn, vpaths);
-+    lists.set(key, { at: Date.now(), events });
-+    return { status: 200, events };
++    const at = Date.now();
++    lists.set(key, { at, events });
++    lastGood.set(sn, { at, days, events });
++    return { status: 200, events, at };
 +  }
 +
 +  /** Request one image path from the station: JPEG bytes within ~8 s, or undefined. */

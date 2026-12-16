@@ -2,6 +2,9 @@
 
 What changed and when. Newest first; the details are in `git log`.
 
+- **2026-12-16** 0.9.0-audio.6: an eleventh patch for the doorbell's event list. Its Chime T8020 drops the records
+  query for hours at a time, and /events answered 502 all that while; it now serves the last good list (at most a
+  day old) with `stale: true` and `at`, and asks the plaintext query five times instead of three.
 - **2026-12-11** 0.9.0-audio.5: five patches for the indoor camera's playback. A per-camera playback slot where a
   newer playback takes the camera (stop, wait for the camera to settle, start), so a jump no longer waits for the
   clip fetched ahead; range downloads as a job (`/export`); and the recording as a growing HLS playlist (`/hls`)

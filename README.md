@@ -34,6 +34,7 @@ once a release includes them.
 | `patches/0008-Export-a-range-…patch` | `/export`: a range of the continuous recording as one mp4, made by a job in pieces. Tests included. |
 | `patches/0009-Continuous-recording-as-a-growing-HLS-…patch` | `/hls`: the continuous recording as a growing HLS playlist that plays from its first frames. Tests included. |
 | `patches/0010-The-playback-slot-holds-up-…patch` | Fixes from a review of 0006–0009: a stream between pieces gives the camera up at once, a paused player doesn't hold it, an event download claims the slot, the DB lock stays within `hardMs`. Tests included. |
+| `patches/0011-events-serves-the-last-good-list-…patch` | `/events` answers with the camera's last good list (`stale: true`, `at`) while its station doesn't answer, and asks the plaintext query five times. Tests included. |
 | | The patches apply in order with `git am` on the official bridge; `runtime.patch` is all of them minus tests. They're what goes upstream. |
 | `scripts/check-upstream.sh` | Checks the official app for a new version, applies the patches to its bridge, runs the bridge's tests and builds the app. |
 | `scripts/make-app-config.py` | Writes the app's `config.yaml` from the official one. |
