@@ -2,6 +2,8 @@
 
 What changed and when. Newest first; the details are in `git log`.
 
+- **2026-12-22** 0.9.0-audio.7: a twelfth patch for choppy live audio. go2rtc's ADTS reader stamped the
+  cameras' audio 5.6 times faster than real time; ffmpeg now reads `/audio` and publishes it to go2rtc over RTSP.
 - **2026-12-16** 0.9.0-audio.6: an eleventh patch for the doorbell's event list. Its Chime T8020 drops the records
   query for hours at a time, and /events answered 502 all that while; it now serves the last good list (at most a
   day old) with `stale: true` and `at`, and asks the plaintext query five times instead of three.

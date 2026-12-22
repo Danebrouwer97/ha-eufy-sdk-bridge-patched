@@ -6,8 +6,9 @@ station's event list, each event's picture and its video), the `deviceStatus` na
 cameras' Connectivity sensors, and **the indoor camera's recordings** (its events, and its continuous recording's
 timeline and playback). It runs instead of the official app, not beside it.
 
-Live sound from the cameras isn't patched: the official bridge has it since 0.8.0 (app 0.9.0), as
-`/audio/<serial>`, a second go2rtc source re-encoded to Opus for WebRTC.
+Live sound comes from the official bridge (since 0.8.0, app 0.9.0), as `/audio/<serial>`, a second go2rtc
+source re-encoded to Opus for WebRTC. The twelfth patch only changes how go2rtc reads it, because go2rtc's own
+reader made it play choppy.
 
 ## Why the patches exist
 
@@ -44,6 +45,7 @@ minus their tests.
 | `src/playback-stream.mjs`, `src/mpegts.mjs`, new | `POST /hls/<serial>?start=<s>&speed=1\|4`, then `GET /hls/<serial>/<id>/index.m3u8` and its `.ts` segments, `POST /hls/<serial>/<id>/stop`: the continuous recording as a growing (EVENT) HLS playlist that plays from its first segments, with `EXT-X-PROGRAM-DATE-TIME` per segment. The bridge writes the MPEG-TS itself (no ffmpeg); the camera plays in pieces of at most 20 s and stops while a minute is buffered ahead of the viewer. |
 | `src/http-routes.mjs`, `server.mjs` | Wire the routes in. |
 | `src/device-view.mjs` | Reports param 1131 as `deviceStatus` where a model's own property table leaves it unnamed (`unknown_1131` on a T8210C doorbell and a T8W11C indoor camera under eufy-sdk 0.6.0). The integration only creates a device's Connectivity sensor when `deviceStatus` is present, so without this those two cameras lose it. |
+| `go2rtc-config.mjs`, changed by the twelfth patch | Each camera's `/audio` reaches go2rtc through ffmpeg (`exec:ffmpeg … -f aac -i <url> -c:a aac -b:a 64k -f rtsp {output}`) instead of go2rtc's own ADTS reader. That reader stamps every frame from a 90 kHz wall clock on a 16 kHz track, so the live audio ran 5.6 times faster than real time and played choppy in every consumer, Home Assistant's WebRTC included. ffmpeg stamps by sample count; it re-encodes because it can't copy ADTS into RTSP. |
 | `src/ptz-direct.mjs`, new; `src/ws-server.mjs`, changed by the fifth patch | Pan and tilt on the Indoor Cam C220 (T8W11): it turns but never answers eufy-sdk's answered write, so through the SDK each tap failed after 30 s and queued the next. `device.action` left/right/up/down for that model goes out straight on the session the SDK would use (the live stream's while one runs), with its seal, and isn't waited for. Other cameras and presets are unchanged. |
 
 The bridge's test suite passes with the patches: 480 tests, 83 of them new.

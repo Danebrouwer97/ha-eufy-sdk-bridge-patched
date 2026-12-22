@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0-audio.7
+
+- **Live audio plays in real time** (twelfth patch, `go2rtc-config.mjs`). The cameras' live sound was choppy:
+  go2rtc 1.9's ADTS reader, used for `/audio`, stamps every frame from a 90 kHz wall clock on a 16 kHz track, so
+  the audio ran 5.6 times faster than real time in every consumer, Home Assistant's WebRTC included. Each camera's
+  audio source is now ffmpeg reading `/audio` and publishing AAC to go2rtc over RTSP, stamped by sample count
+  (re-encoded at 64 kbit/s, because ffmpeg can't copy ADTS into RTSP). 479 bridge tests pass; one skips without ffmpeg.
+
 ## 0.9.0-audio.6
 
 - **`/events` keeps answering while the station doesn't** (eleventh patch, `src/station-events.mjs`). A Chime T8020

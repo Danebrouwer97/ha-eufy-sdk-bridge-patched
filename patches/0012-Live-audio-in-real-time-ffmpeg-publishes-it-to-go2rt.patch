@@ -1,0 +1,126 @@
+From b5a8a25a8b521952b5a67005271aca7329397f44 Mon Sep 17 00:00:00 2001
+From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:09:43 +0000
+Subject: [PATCH] Live audio in real time: ffmpeg publishes it to go2rtc
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The indoor camera's live sound was choppy. The bridge's /audio was complete (314 ADTS frames in 20 s, 64 ms
+each), but go2rtc's RTSP output of it carried 76 s of timestamps in 11 s of wall clock: go2rtc 1.9's ADTS reader
+stamps every frame with core.Now90000() on a track it declares at 16 kHz, 5.6 times too fast (each 64 ms frame
+0.36 s apart). That reader is behind both a plain http source and go2rtc's ffmpeg: sources for AAC, which pipe
+`-f adts -` back into it; it is still there in go2rtc 1.9.14. Every consumer of the AAC track got it, among them
+Home Assistant's own go2rtc, which re-encodes it to Opus for WebRTC.
+
+The audio source is now `exec:ffmpeg … -f aac -i <the /audio URL> -c:a aac -b:a 64k -f rtsp {output}`: ffmpeg
+stamps by sample count and publishes over RTSP, so go2rtc's ADTS reader isn't used. It re-encodes because ffmpeg
+can't copy ADTS into RTSP ("AAC with no global headers", with or without aac_adtstoasc). Measured on the indoor
+camera through a second go2rtc 1.9.9 in the app: the AAC track at 1.02x real time, the Opus loopback at 0.99x,
+video with it at real time.
+
+The tests expect the new source line.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ go2rtc-config.mjs           | 11 ++++++++++-
+ src/live-audio.mjs          |  4 ++--
+ test/go2rtc-config.test.mjs | 13 +++++++------
+ test/optical-views.test.mjs |  2 +-
+ 4 files changed, 20 insertions(+), 10 deletions(-)
+
+diff --git a/go2rtc-config.mjs b/go2rtc-config.mjs
+index e9eba39..b2914e8 100644
+--- a/go2rtc-config.mjs
++++ b/go2rtc-config.mjs
+@@ -32,6 +32,15 @@ function videoParams(cfg, sn) {
+   return `#video=h264${size}${RATE_CAP}`;
+ }
+ 
++// How a camera's live audio (the bridge's /audio, raw ADTS AAC) reaches go2rtc: ffmpeg reads it and publishes
++// it to go2rtc over RTSP, re-encoded to AAC at the camera's own rate and channels. go2rtc 1.9's own ADTS reader
++// (a plain http source, and the adts pipe its ffmpeg: sources use for AAC) stamps every frame from a 90 kHz wall
++// clock on a track it declares at the camera's rate, 16 kHz: the audio ran 5.6 times faster than real time and
++// played choppy. ffmpeg stamps by sample count. It re-encodes because ffmpeg can't copy ADTS into RTSP ("AAC with
++// no global headers"); 16 kHz mono costs next to nothing.
++const audioSource = (url) =>
++  `exec:ffmpeg -hide_banner -v error -fflags nobuffer -f aac -i ${url} -c:a aac -b:a 64k -f rtsp {output}`;
++
+ // Models whose raw feed codec is known, so ffmpeg is told the format instead of probing for it.
+ const H264_MODELS = ["T8400", "T8410"];
+ const HEVC_MODELS = ["T8170"]; // SoloCam S340 (verified HEVC Annex-B)
+@@ -77,7 +86,7 @@ export async function writeGo2rtcConfig(cfg, devices) {
+       const audioPath = view.stream.replace(/^\/stream\//, "/audio/");
+       lines.push(`  ${view.id}:`);
+       lines.push(`    - ffmpeg:${base}${view.stream}${video}#async${input}`);
+-      lines.push(`    - ${base}${audioPath}`);
++      lines.push(`    - ${audioSource(base + audioPath)}`);
+       lines.push(`    - ffmpeg:${view.id}#audio=opus#raw=-af asetpts=N/SR/TB`);
+     }
+   }
+diff --git a/src/live-audio.mjs b/src/live-audio.mjs
+index b2083c2..6f8fe6e 100644
+--- a/src/live-audio.mjs
++++ b/src/live-audio.mjs
+@@ -1,5 +1,5 @@
+-// Live audio for /audio/<sn>: the camera's AAC-LC as a raw ADTS byte stream, which go2rtc reads as a second
+-// source next to /stream's video.
++// Live audio for /audio/<sn>: the camera's AAC-LC as a raw ADTS byte stream, which ffmpeg re-encodes into
++// go2rtc as a second source next to /stream's video.
+ //
+ // /stream can't carry it: openReadable() is video-only by the SDK's contract (audio is never interleaved
+ // into raw Annex-B). live() is the SDK's audio egress, and it joins the SAME shared pull as /stream, so
+diff --git a/test/go2rtc-config.test.mjs b/test/go2rtc-config.test.mjs
+index c193a6f..936b2f5 100644
+--- a/test/go2rtc-config.test.mjs
++++ b/test/go2rtc-config.test.mjs
+@@ -1,9 +1,10 @@
+ // The generated go2rtc config is what every consumer ends up pulling, so its source lines carry the
+ // flags that decide whether a stream is usable. `#async` re-stamps frames from the wall clock: without
+ // it the eufy feed's own timestamps (dts 0, then a jump) make Home Assistant abort a picture that is
+-// already flowing — "Timestamp discontinuity detected: last dts = 0, dts = 4219155056". Audio is read by
+-// go2rtc itself: `ffmpeg:…#audio=copy` cannot write raw ADTS to RTSP ("AAC with no global headers"), and
+-// a failed audio source takes the whole audio track with it.
++// already flowing — "Timestamp discontinuity detected: last dts = 0, dts = 4219155056". Audio comes through
++// ffmpeg re-encoding to AAC over RTSP: go2rtc's own ADTS reader stamps it 5.6 times too fast (go2rtc-config.mjs),
++// and ffmpeg cannot copy raw ADTS to RTSP ("AAC with no global headers"), where a failed audio source takes the
++// whole audio track with it.
+ import fs from "node:fs";
+ import http from "node:http";
+ import os from "node:os";
+@@ -35,11 +36,11 @@ test("every camera stream is generated with #async", async () => {
+   assert.match(yaml, /\n {2}CAM1:\n {4}- ffmpeg:http:\/\/127\.0\.0\.1:3000\/stream\/CAM1#video=copy#async\n/);
+ });
+ 
+-test("each camera's audio is read by go2rtc itself, with an Opus loopback for WebRTC", async () => {
++test("each camera's audio is re-encoded by ffmpeg to RTSP, with an Opus loopback for WebRTC", async () => {
+   const { yaml } = await generate();
+   assert.ok(
+     yaml.includes(
+-      "#async\n    - http://127.0.0.1:3000/audio/CAM1\n    - ffmpeg:CAM1#audio=opus#raw=-af asetpts=N/SR/TB\n",
++      "#async\n    - exec:ffmpeg -hide_banner -v error -fflags nobuffer -f aac -i http://127.0.0.1:3000/audio/CAM1 -c:a aac -b:a 64k -f rtsp {output}\n    - ffmpeg:CAM1#audio=opus#raw=-af asetpts=N/SR/TB\n",
+     ),
+   );
+   assert.ok(!yaml.includes("audio=copy"), "an ffmpeg copy of raw ADTS fails on RTSP and loses the audio track");
+@@ -60,7 +61,7 @@ test("secondary NVR audio and Opus loopback retain the advertised optical source
+   ]);
+   assert.ok(
+     yaml.includes(
+-      "CAMERA_S4_view_1:\n    - ffmpeg:http://127.0.0.1:3000/stream/CAMERA_S4?view=1#video=copy#async\n    - http://127.0.0.1:3000/audio/CAMERA_S4?view=1\n    - ffmpeg:CAMERA_S4_view_1#audio=opus#raw=-af asetpts=N/SR/TB\n",
++      "CAMERA_S4_view_1:\n    - ffmpeg:http://127.0.0.1:3000/stream/CAMERA_S4?view=1#video=copy#async\n    - exec:ffmpeg -hide_banner -v error -fflags nobuffer -f aac -i http://127.0.0.1:3000/audio/CAMERA_S4?view=1 -c:a aac -b:a 64k -f rtsp {output}\n    - ffmpeg:CAMERA_S4_view_1#audio=opus#raw=-af asetpts=N/SR/TB\n",
+     ),
+   );
+ });
+diff --git a/test/optical-views.test.mjs b/test/optical-views.test.mjs
+index 4f69826..3530f48 100644
+--- a/test/optical-views.test.mjs
++++ b/test/optical-views.test.mjs
+@@ -221,7 +221,7 @@ test("Full HD flows through advertised sources, HTTP and go2rtc without replacin
+       config.includes(
+         `  ${source.id}:\n` +
+           `    - ffmpeg:http://127.0.0.1:3000${source.stream}#video=copy#async\n` +
+-          `    - http://127.0.0.1:3000${audioPath}\n` +
++          `    - exec:ffmpeg -hide_banner -v error -fflags nobuffer -f aac -i http://127.0.0.1:3000${audioPath} -c:a aac -b:a 64k -f rtsp {output}\n` +
+           `    - ffmpeg:${source.id}#audio=opus#raw=-af asetpts=N/SR/TB`,
+       ),
+       `matching video, audio and Opus sources for ${source.id}`,

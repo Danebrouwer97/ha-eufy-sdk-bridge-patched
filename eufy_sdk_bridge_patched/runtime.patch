@@ -1,3 +1,32 @@
+diff --git a/go2rtc-config.mjs b/go2rtc-config.mjs
+index e9eba39..b2914e8 100644
+--- a/go2rtc-config.mjs
++++ b/go2rtc-config.mjs
+@@ -32,6 +32,15 @@ function videoParams(cfg, sn) {
+   return `#video=h264${size}${RATE_CAP}`;
+ }
+ 
++// How a camera's live audio (the bridge's /audio, raw ADTS AAC) reaches go2rtc: ffmpeg reads it and publishes
++// it to go2rtc over RTSP, re-encoded to AAC at the camera's own rate and channels. go2rtc 1.9's own ADTS reader
++// (a plain http source, and the adts pipe its ffmpeg: sources use for AAC) stamps every frame from a 90 kHz wall
++// clock on a track it declares at the camera's rate, 16 kHz: the audio ran 5.6 times faster than real time and
++// played choppy. ffmpeg stamps by sample count. It re-encodes because ffmpeg can't copy ADTS into RTSP ("AAC with
++// no global headers"); 16 kHz mono costs next to nothing.
++const audioSource = (url) =>
++  `exec:ffmpeg -hide_banner -v error -fflags nobuffer -f aac -i ${url} -c:a aac -b:a 64k -f rtsp {output}`;
++
+ // Models whose raw feed codec is known, so ffmpeg is told the format instead of probing for it.
+ const H264_MODELS = ["T8400", "T8410"];
+ const HEVC_MODELS = ["T8170"]; // SoloCam S340 (verified HEVC Annex-B)
+@@ -77,7 +86,7 @@ export async function writeGo2rtcConfig(cfg, devices) {
+       const audioPath = view.stream.replace(/^\/stream\//, "/audio/");
+       lines.push(`  ${view.id}:`);
+       lines.push(`    - ffmpeg:${base}${view.stream}${video}#async${input}`);
+-      lines.push(`    - ${base}${audioPath}`);
++      lines.push(`    - ${audioSource(base + audioPath)}`);
+       lines.push(`    - ffmpeg:${view.id}#audio=opus#raw=-af asetpts=N/SR/TB`);
+     }
+   }
 diff --git a/server.mjs b/server.mjs
 index be4b20c..9124742 100644
 --- a/server.mjs
@@ -1292,6 +1321,18 @@ index 653f20b..b2cde81 100644
      return json(res, 404, { error: "not found" });
    };
  }
+diff --git a/src/live-audio.mjs b/src/live-audio.mjs
+index b2083c2..6f8fe6e 100644
+--- a/src/live-audio.mjs
++++ b/src/live-audio.mjs
+@@ -1,5 +1,5 @@
+-// Live audio for /audio/<sn>: the camera's AAC-LC as a raw ADTS byte stream, which go2rtc reads as a second
+-// source next to /stream's video.
++// Live audio for /audio/<sn>: the camera's AAC-LC as a raw ADTS byte stream, which ffmpeg re-encodes into
++// go2rtc as a second source next to /stream's video.
+ //
+ // /stream can't carry it: openReadable() is video-only by the SDK's contract (audio is never interleaved
+ // into raw Annex-B). live() is the SDK's audio egress, and it joins the SAME shared pull as /stream, so
 diff --git a/src/mpegts.mjs b/src/mpegts.mjs
 new file mode 100644
 index 0000000..3d06fef
