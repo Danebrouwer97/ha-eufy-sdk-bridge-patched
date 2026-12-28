@@ -2,6 +2,8 @@
 
 What changed and when. Newest first; the details are in `git log`.
 
+- **2026-12-28** 0.11.0-audio.3: a thirteenth patch fixes the indoor camera's event list, whose level-2 read
+  called a session method eufy-sdk 0.7.0 removed. Found on the camera after 0.11.0-audio.2 went in.
 - **2026-12-28** 0.11.0-audio.2: a new twelfth patch opens the Indoor Cam C220's sealed live audio, which eufy-sdk
   0.7.0 and later passed on as ciphertext (official issue #307). 0.11.0-audio.1 was installed and taken back the
   same day for lacking that sound.
