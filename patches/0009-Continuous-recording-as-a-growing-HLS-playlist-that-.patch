@@ -1,8 +1,8 @@
-From 2a893f3948298b17d499eba5b57a8f29b26709cc Mon Sep 17 00:00:00 2001
+From 40af5ef8c7d2b1698ba704fddd7bee4de4f4770d Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 18:38:46 +0100
-Subject: [PATCH 09/11] Continuous recording as a growing HLS playlist that
- plays from its first frames
+Subject: [PATCH 9/9] Continuous recording as a growing HLS playlist that plays
+ from its first frames
 
 /hls/<sn> (playback-stream.mjs): POST ?start&speed starts a stream and answers once
 its first segments are written (about a second after the camera starts) with the
@@ -41,46 +41,46 @@ with the reason). Streams live in the tmp dir, cleaned at start-up and shutdown.
  create mode 100644 test/playback-stream.test.mjs
 
 diff --git a/server.mjs b/server.mjs
-index 1188443..919f514 100644
+index 7326be9..35ed484 100644
 --- a/server.mjs
 +++ b/server.mjs
 @@ -7,6 +7,7 @@
  //   HTTP  :PORT/clip/<sn>      the latest detection's recording, as an mp4 (HomeBase 2)
- //   HTTP  :PORT/recordings/<sn>          a camera's recordings today, or on ?day=YYYY-MM-DD (HomeBase 3)
+ //   HTTP  :PORT/recordings/<sn>          a camera's recordings today (HomeBase 3)
  //   HTTP  :PORT/recording/<sn>/<name>    one stored recording, as an mp4
 +//   HTTP  :PORT/hls/<sn>/...             the continuous recording as a growing HLS playlist (indoor camera)
  //   HTTP  :PORT/healthz        liveness + auth state + which cameras are streaming
  //
  // This file is just the WIRING. Each concern lives in src/: config, the SDK client, the shared runtime
-@@ -39,6 +40,7 @@ import { createRecordings } from "./src/recordings.mjs";
+@@ -37,6 +38,7 @@ import { createRecordings } from "./src/recordings.mjs";
  import { createStationEvents } from "./src/station-events.mjs";
  import { createContinuous } from "./src/continuous.mjs";
  import { createExports } from "./src/playback-export.mjs";
 +import { createPlaybackStreams } from "./src/playback-stream.mjs";
  import { createRecordingArchive } from "./src/recording-archive.mjs";
- import { createStationStorage } from "./src/station-storage.mjs";
  import { createHttpHandler } from "./src/http-routes.mjs";
-@@ -95,6 +97,7 @@ Object.assign(
+ import { createWsServer } from "./src/ws-server.mjs";
+@@ -90,6 +92,7 @@ Object.assign(
    createStationEvents(ctx),
    createContinuous(ctx),
    createExports(ctx),
 +  createPlaybackStreams(ctx),
    createRecordingArchive(ctx),
-   createStationStorage(ctx),
  );
-@@ -161,6 +164,7 @@ async function shutdown() {
-   timers.stationStorage = null; // a read still finishing plans no retry
+ 
+@@ -154,6 +157,7 @@ async function shutdown() {
+   clearTimeout(timers.recordingsMidnight);
+   timers.recordings = timers.recordingsMidnight = null; // a sweep still finishing plans no further read
    flags.go2rtcProc?.kill();
-   await ctx.stopLockActivity();
 +  await ctx.stopPlaybackStreams?.(); // each camera playback gets its stop
    await closeStreamClients();
    await ctx.stopSolix?.();
    await eufy.disconnect?.();
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index 1abd154..965c2b0 100644
+index ba2ec66..5ba06e1 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
-@@ -196,6 +196,25 @@ export function createHttpHandler(ctx) {
+@@ -572,6 +572,25 @@ export function createHttpHandler(ctx) {
        }
        return json(res, 405, { error: "method not allowed" });
      }

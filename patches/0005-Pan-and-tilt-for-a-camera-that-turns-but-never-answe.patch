@@ -1,7 +1,7 @@
-From 68a27b6f0105a2e17c565e164110604ac3d8b191 Mon Sep 17 00:00:00 2001
+From 8e98a23d649fb870bb078fce29c78c99b88d69b7 Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 16:28:52 +0000
-Subject: [PATCH 05/11] Pan and tilt for a camera that turns but never answers
+Subject: [PATCH 5/5] Pan and tilt for a camera that turns but never answers
  the write
 
 eufy-sdk sends a rotate (1700 commandType 6030) as an answered write: it waits
@@ -93,21 +93,21 @@ index 0000000..9b10c40
 +  return true;
 +}
 diff --git a/src/ws-server.mjs b/src/ws-server.mjs
-index 81939b4..891b7d8 100644
+index 8f4abc3..0fe587f 100644
 --- a/src/ws-server.mjs
 +++ b/src/ws-server.mjs
-@@ -9,6 +9,7 @@ import { redactSecrets } from "./redact.mjs";
+@@ -8,6 +8,7 @@ import { SOLIX_CONTROLS, SOLIX_DISABLED } from "./solix.mjs";
+ import { redactSecrets } from "./redact.mjs";
  import { cameraViews, cameraView, validView } from "./camera-views.mjs";
  import { takeScreenshot } from "./screenshot.mjs";
- import { createSirenActions } from "./siren-action.mjs";
 +import { rotateRequest, sendDirectPtz } from "./ptz-direct.mjs";
  
  // Commands that require an authenticated eufy session — gated in one place before dispatch. (auth.* and
  // solix.* run before this gate, so a client can drive 2FA/captcha and Solix while eufy is still pending.)
-@@ -229,6 +230,15 @@ export function createWsServer(ctx, httpServer) {
+@@ -187,6 +188,15 @@ export function createWsServer(ctx, httpServer) {
+           const dev = await eufy.getDevice(msg.sn);
            // Capability surfaces that expose actions. Add more accessors here as needed.
            const ptz = dev.ptz?.();
-           const siren = dev.siren?.();
 +          // Pan/tilt on a camera that turns but never answers the write goes out unanswered (ptz-direct.mjs):
 +          // through the SDK each tap failed after 30 s and queued the next behind it.
 +          if (!action.includes(".") && rotateRequest(action) && typeof ptz?.[action] === "function") {
