@@ -36,6 +36,7 @@ once a release includes them.
 | `patches/0010-The-playback-slot-holds-up-…patch` | Fixes from a review of 0006–0009: a stream between pieces gives the camera up at once, a paused player doesn't hold it, an event download claims the slot, the DB lock stays within `hardMs`. Tests included. |
 | `patches/0011-events-serves-the-last-good-list-…patch` | `/events` answers with the camera's last good list (`stale: true`, `at`) while its station doesn't answer, and asks the plaintext query five times. Tests included. |
 | `patches/0012-Live-audio-from-a-camera-that-counts-its-audio-seal-…patch` | Opens the C220's sealed live audio, whose length field counts the seal's tag and nonce, so eufy-sdk passed it on as ciphertext (official issue #307). Tests included. |
+| `patches/0013-The-indoor-camera-s-event-list-…patch` | The indoor camera's event list reads through `sendSetPayload`, since eufy-sdk 0.7.0 removed `sendControlLevel2`. Tests updated. |
 | | The patches apply in order with `git am` on the official bridge; `runtime.patch` is all of them minus tests. They're what goes upstream. |
 | `scripts/check-upstream.sh` | Checks the official app for a new version, applies the patches to its bridge, runs the bridge's tests and builds the app. |
 | `scripts/make-app-config.py` | Writes the app's `config.yaml` from the official one. |

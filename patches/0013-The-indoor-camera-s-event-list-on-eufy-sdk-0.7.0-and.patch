@@ -1,0 +1,101 @@
+From 251bdc51b1868cb786e80959ac21f06de40f7989 Mon Sep 17 00:00:00 2001
+From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 22:22:03 +0000
+Subject: [PATCH] The indoor camera's event list on eufy-sdk 0.7.0 and later
+
+readDbLevel2 sent its history_record_info reads with the session's sendControlLevel2, which eufy-sdk 0.7.0
+removed: since then the session seals every command by its own level, and on the C220's session that is the
+level-2 form. /events for the camera answered 502 "session.sendControlLevel2 is not a function".
+
+The read now goes through sendSetPayload with the same envelope ({account_id, cmd: 1306, mChannel, mValue3: 0,
+payload: {cmd, table, payload, transaction}}), and a session without hasLevel2Key still throws noLevel2.
+Checked on the C220 under the official 0.11.0 image: /events answers 200 again.
+
+The playback and pan/tilt paths keep their sendRawLevel2 fallback, which eufy-sdk 0.7.0 and later no longer have;
+their first path is already sealed by the session there, and both work on the camera.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/station-events.mjs      | 15 +++++++--------
+ test/indoor-events.test.mjs |  9 +++++----
+ 2 files changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/src/station-events.mjs b/src/station-events.mjs
+index 7601e8a..9f7546d 100644
+--- a/src/station-events.mjs
++++ b/src/station-events.mjs
+@@ -23,7 +23,7 @@
+ // several days, with each event's kind (ring, person, motion) and picture.
+ //
+ // A standalone indoor camera (Indoor Cam C220, T8W11; the camera is its own station, see continuous.mjs) ACKs the
+-// SDK's level-1 database query and ignores it. It answers the level-2 form (sendControlLevel2 1306), often in
++// SDK's level-1 database query and ignores it. It answers the level-2 form (1306 in a sealed set-payload), often in
+ // plaintext (signCode 0, which the SDK's dbChunk skips), and only one day at a time: inner cmd 10008 lists the days
+ // that have records, then 10017 is asked for each of those days (start_date = end_date). Its event videos stream on
+ // channel 101, and its keyframe key is derived from the camera's own serial and p2p_did.
+@@ -196,8 +196,9 @@ export function replyDocs(text) {
+ }
+ 
+ /**
+- * One level-2 read of history_record_info on a standalone camera: `sendControlLevel2(1306, channel, accountId,
+- * {cmd, table, payload, transaction}, 0)`, then every 1306 frame's text, plaintext or opened, is joined until a
++ * One level-2 read of history_record_info on a standalone camera: a 1350 set-payload of `{account_id, cmd: 1306,
++ * mChannel: channel, mValue3: 0, payload: {cmd, table, payload, transaction}}`, sealed by the session (eufy-sdk 0.7.0
++ * and later seal every command by the session's level, so `sendSetPayload` sends the level-2 form), then every 1306 frame's text, plaintext or opened, is joined until a
+  * complete reply with `data` arrives. A bare `{mIntRet: 0}` is taken as no rows when nothing follows it. Asks twice
+  * when the camera drops the request. Answers the reply; throws on no answer or a non-zero mIntRet, and with
+  * `noLevel2` set when the session holds no level-2 key.
+@@ -227,14 +228,12 @@ export async function readDbLevel2(
+     for (let attempt = 0; attempt < attempts && !doc && !failure; attempt++) {
+       text = "";
+       ackAt = undefined;
+-      const sent = session.sendControlLevel2(
++      if (!session.hasLevel2Key) throw Object.assign(new Error("the session holds no level-2 key"), { noLevel2: true });
++      session.sendSetPayload(
+         CMD_DATABASE,
+-        channel,
+-        accountId,
+         { cmd: innerCmd, table: "history_record_info", payload: query, transaction: String(Date.now()) },
+-        0,
++        { channel, accountId, mValue3: 0 },
+       );
+-      if (!sent) throw Object.assign(new Error("the session holds no level-2 key"), { noLevel2: true });
+       const until = Date.now() + timeoutMs;
+       while (!doc && !failure && Date.now() < until && !(ackAt && Date.now() - ackAt >= ackGraceMs)) await sleep(100);
+       if (!doc && !failure && ackAt) doc = { mIntRet: 0, data: [] };
+diff --git a/test/indoor-events.test.mjs b/test/indoor-events.test.mjs
+index fb25f6c..8f6dcbf 100644
+--- a/test/indoor-events.test.mjs
++++ b/test/indoor-events.test.mjs
+@@ -76,7 +76,8 @@ function indoorSession(byDay) {
+     queryRecordPage: async () => {
+       throw new Error("no encrypted reply on this camera");
+     },
+-    sendControlLevel2(cmd, channel, accountId, payload, mValue3) {
++    hasLevel2Key: true,
++    sendSetPayload(cmd, payload, { channel, accountId, mValue3 }) {
+       s.reads.push({ cmd, channel, accountId, payload, mValue3 });
+       const q = payload.payload;
+       if (payload.cmd === 10008) {
+@@ -206,18 +207,18 @@ test("replyDocs finds whole JSON objects in joined frame text, braces in strings
+ 
+ test("readDbLevel2: a non-zero mIntRet throws, a bare ack is no rows, and no level-2 key says so", async () => {
+   const s = new EventEmitter();
+-  s.sendControlLevel2 = (cmd, ch, acc, payload, mValue3) => {
++  s.hasLevel2Key = true;
++  s.sendSetPayload = (cmd, payload, { mValue3 }) => {
+     assert.equal(cmd, 1306);
+     assert.equal(mValue3, 0);
+     assert.equal(payload.table, "history_record_info");
+     assert.match(payload.transaction, /^\d+$/);
+     emitReply(s, payload.cmd === 1 ? { mIntRet: -104 } : { mIntRet: 0 });
+-    return true;
+   };
+   await assert.rejects(readDbLevel2(s, { accountId: "a", innerCmd: 1, query: {} }), /-104/);
+   const empty = await readDbLevel2(s, { accountId: "a", innerCmd: 2, query: {}, ackGraceMs: 50 });
+   assert.deepEqual(empty.data, []);
+-  s.sendControlLevel2 = () => false;
++  s.hasLevel2Key = false;
+   await assert.rejects(readDbLevel2(s, { accountId: "a", innerCmd: 2, query: {} }), (e) => e.noLevel2 === true);
+ });
+ 

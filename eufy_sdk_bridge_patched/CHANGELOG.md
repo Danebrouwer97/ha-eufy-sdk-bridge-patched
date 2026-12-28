@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0-audio.3
+
+- **The indoor camera's event list works again** (thirteenth patch, `src/station-events.mjs`). Its level-2 reads
+  used a session method eufy-sdk 0.7.0 removed, so `/events` for the C220 answered 502 on 0.11.0-audio.1 and .2.
+  They now go through the SDK's `sendSetPayload`, which the session seals at level 2 by itself.
+
 ## 0.11.0-audio.2
 
 - **Live sound from the Indoor Cam C220 again** (twelfth patch, `src/sealed-audio.mjs`). Since eufy-sdk 0.7.0
