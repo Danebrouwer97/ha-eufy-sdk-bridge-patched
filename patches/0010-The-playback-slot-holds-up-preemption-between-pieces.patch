@@ -1,4 +1,4 @@
-From b9c52c2008ccce38bbc74120eaa1bc12cf2214e0 Mon Sep 17 00:00:00 2001
+From 93f112b294bc8e55a667e7e87e241afd1d9d7186 Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 18:59:20 +0100
 Subject: [PATCH 10/11] The playback slot holds up: preemption between pieces,
@@ -27,11 +27,11 @@ A review of the playback slot (patches 0006-0009) found these, fixed here:
  src/playback-export.mjs       |  3 +-
  src/playback-stream.mjs       | 28 ++++++++++++------
  src/station-events.mjs        | 21 ++++++++++++--
- test/continuous.test.mjs      |  3 +-
+ test/continuous.test.mjs      |  6 ++--
  test/indoor-events.test.mjs   | 54 +++++++++++++++++++++++++++++++++--
  test/playback-slot.test.mjs   | 44 ++++++++++++++++++++++++++++
  test/playback-stream.test.mjs | 44 ++++++++++++++++++++++++++++
- 9 files changed, 205 insertions(+), 18 deletions(-)
+ 9 files changed, 207 insertions(+), 19 deletions(-)
 
 diff --git a/server.mjs b/server.mjs
 index 919f514..e0f6ef7 100644
@@ -243,10 +243,20 @@ index e54c572..d3fd1b5 100644
            };
            const run = previous.then(download, download);
 diff --git a/test/continuous.test.mjs b/test/continuous.test.mjs
-index ed4feb2..d8964cc 100644
+index ed4feb2..379349a 100644
 --- a/test/continuous.test.mjs
 +++ b/test/continuous.test.mjs
-@@ -764,7 +764,8 @@ test("/playback: asking again for a clip a stream just cancelled plays it again,
+@@ -592,7 +592,8 @@ test("/playback serves the clip as mp4 with its first/last frame times, cached;
+       s.emitSoon([codeFrame(CODE), ...footage(T0, 6)]);
+     },
+   });
+-  const t = await setup(s, { idleMs: 3000, settleQuietMs: 50 });
++  // settleMaxMs short: a lock turn is hardMs minus it, and must leave idleMs for the clip
++  const t = await setup(s, { idleMs: 3000, settleQuietMs: 50, settleMaxMs: 300 });
+   try {
+     const r = await get(t, `/playback/${SN}?start=1765000000&seconds=5&speed=1`);
+     assert.equal(r.status, 200, r.body.toString());
+@@ -764,7 +765,8 @@ test("/playback: asking again for a clip a stream just cancelled plays it again,
  
  test("/playback: the clip that replaces a cancelled one plays in its DB-lock turn, unless too little is left", async () => {
    const s = playingCamera({ everyMs: 3 });
