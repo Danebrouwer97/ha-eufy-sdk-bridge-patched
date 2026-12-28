@@ -2,6 +2,9 @@
 
 What changed and when. Newest first; the details are in `git log`.
 
+- **2026-12-28** 0.11.0-audio.1: rebuilt on the official app 0.11.0 (bridge 0.10.0), skipping 0.10.0, which drained
+  battery cameras. Its go2rtc 1.11.0 fixes the audio stamping, so the twelfth patch is dropped; the other eleven
+  were ported to the official bridge's split HTTP routes.
 - **2026-12-22** 0.9.0-audio.7: a twelfth patch for choppy live audio. go2rtc's ADTS reader stamped the
   cameras' audio 5.6 times faster than real time; ffmpeg now reads `/audio` and publishes it to go2rtc over RTSP.
 - **2026-12-16** 0.9.0-audio.6: an eleventh patch for the doorbell's event list. Its Chime T8020 drops the records

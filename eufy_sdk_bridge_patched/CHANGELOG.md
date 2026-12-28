@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.11.0-audio.1
+
+- Rebuilt on the official eufy-sdk bridge app 0.11.0 (bridge 0.10.0, eufy-sdk 0.8.0), skipping 0.10.0: that one kept
+  standalone battery cameras awake by re-reading the device list every 30-60 s. The official app adds the
+  `no_audio` and `vault_password` options, automatic re-login, siren actions and HomeBase 3 storage.
+- **The twelfth patch is dropped.** The official app bundles go2rtc 1.11.0, which stamps AAC by frame count, so
+  live audio plays in real time without the ffmpeg detour (official bridge #286).
+- The other eleven patches are ported to the official bridge's split `http-routes.mjs` (routes in `routes/`): the
+  patches' routes stay in its dispatcher, and `serveFileRange` moved to `http-util.mjs`. Their own `getDevices()`
+  calls now use the official kept device list, so they wake nothing either. 646 bridge tests pass (83 from the
+  patches, five skip).
+
 ## 0.9.0-audio.7
 
 - **Live audio plays in real time** (twelfth patch, `go2rtc-config.mjs`). The cameras' live sound was choppy:

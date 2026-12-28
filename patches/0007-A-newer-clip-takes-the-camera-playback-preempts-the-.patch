@@ -1,7 +1,7 @@
-From eccd0a353b3163c98eab6df7df07ed06b90d05e0 Mon Sep 17 00:00:00 2001
+From 499cebdd84eb785ab5d0679be5a0fda462aa8077 Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 18:17:39 +0100
-Subject: [PATCH 7/9] A newer clip takes the camera: /playback preempts the
+Subject: [PATCH 07/11] A newer clip takes the camera: /playback preempts the
  playback running on it
 
 /playback for a different clip no longer answers 409 while another playback holds
@@ -51,10 +51,10 @@ camera could start in that moment, alongside the new clip.
  6 files changed, 526 insertions(+), 61 deletions(-)
 
 diff --git a/src/config.mjs b/src/config.mjs
-index 8f50720..a940d65 100644
+index a334f62..7ec8283 100644
 --- a/src/config.mjs
 +++ b/src/config.mjs
-@@ -265,5 +265,22 @@ export function loadConfig(env = process.env) {
+@@ -277,5 +277,22 @@ export function loadConfig(env = process.env) {
      PUSH_STALL_MS,
      SUSPEND_RELEASE_MS,
      STREAM_FAIL_BACKOFF_MAX_MS,
@@ -455,10 +455,10 @@ index 092ea18..ba2d83b 100644
  
    /** A promise that settles once no playback (clip, stream or export) holds the station's camera, or undefined. */
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index a20ca97..0637fe1 100644
+index 37e58cc..49b3001 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
-@@ -530,7 +530,9 @@ export function createHttpHandler(ctx) {
+@@ -154,7 +154,9 @@ export function createHttpHandler(ctx) {
          seconds: q.get("seconds"),
          speed: q.get("speed"),
        })) ?? { status: 404, error: "unsupported" };
@@ -470,12 +470,12 @@ index a20ca97..0637fe1 100644
          "content-type": "video/mp4",
          "cache-control": "private, max-age=600",
 diff --git a/test/config.test.mjs b/test/config.test.mjs
-index a5a9956..041f3e8 100644
+index 009a3ff..092519f 100644
 --- a/test/config.test.mjs
 +++ b/test/config.test.mjs
-@@ -99,3 +99,15 @@ test("STREAM_BATTERY_MAX_MS: a malformed value keeps the safety cap, 0 removes i
-   assert.equal(loadConfig({ ...base, STREAM_BATTERY_MAX_MS: "ten minutes" }).cfg.streamBatteryMaxMs, 600_000);
-   assert.equal(loadConfig({ ...base, STREAM_BATTERY_MAX_MS: "-1" }).cfg.streamBatteryMaxMs, 600_000);
+@@ -110,3 +110,15 @@ test("EUFY_VAULT_PASSWORD is read when set and absent otherwise", () => {
+   assert.equal(loadConfig({ ...base, EUFY_VAULT_PASSWORD: "" }).cfg.vaultPassword, undefined);
+   assert.equal(loadConfig({ ...base, EUFY_VAULT_PASSWORD: "123456" }).cfg.vaultPassword, "123456");
  });
 +
 +test("PLAYBACK_SETTLE_QUIET_MS / PLAYBACK_SETTLE_MAX_MS set the playback settle timings; unset keeps the defaults", () => {
