@@ -1,7 +1,7 @@
-From 44181f0610b1cff07dac5fd9d792e232a07e65c5 Mon Sep 17 00:00:00 2001
+From c55e6c0b472934e5e2f15d899957f58822152cea Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 17:55:07 +0100
-Subject: [PATCH 6/9] The camera's playback slot: cancellable playback that
+Subject: [PATCH 06/11] The camera's playback slot: cancellable playback that
  settles after its stop
 
 One playback at a time per camera, now as a slot every user of the camera's 6001
