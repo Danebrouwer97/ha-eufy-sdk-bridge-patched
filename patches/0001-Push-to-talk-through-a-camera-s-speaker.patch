@@ -1,7 +1,7 @@
-From 6ae6c8e5bad27cf811b3731bf4bffe54c1686798 Mon Sep 17 00:00:00 2001
+From 41ba04d36cbb8a7d395d3b4320b57f8ed002136d Mon Sep 17 00:00:00 2001
 From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 15:04:36 +0000
-Subject: [PATCH 01/11] Push-to-talk through a camera's speaker
+Subject: [PATCH 1/5] Push-to-talk through a camera's speaker
 
 /talk/<sn> takes a streamed POST of PCM (s16le 16 kHz or A-law 8 kHz),
 encodes it to AAC-LC with ffmpeg and plays it through the camera's talkback.
@@ -21,10 +21,10 @@ adds only the other direction.
  create mode 100644 test/talkback.test.mjs
 
 diff --git a/src/config.mjs b/src/config.mjs
-index e633e68..a334f62 100644
+index 0db2166..8f50720 100644
 --- a/src/config.mjs
 +++ b/src/config.mjs
-@@ -95,6 +95,9 @@ export function loadConfig(env = process.env) {
+@@ -96,6 +96,9 @@ export function loadConfig(env = process.env) {
      go2rtcRtspPort: positiveInt(env.GO2RTC_RTSP_PORT) ?? 8554,
      go2rtcWebrtcPort: positiveInt(env.GO2RTC_WEBRTC_PORT) ?? 8555,
      selfHost: env.BRIDGE_SELF_HOST || "127.0.0.1",
@@ -35,30 +35,30 @@ index e633e68..a334f62 100644
      // config.set WS command. 0 disables polling.
      pollMs: env.EUFY_POLL_MS ? Number(env.EUFY_POLL_MS) : undefined,
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index c8fbd84..65d7f6b 100644
+index 653f20b..1d29980 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
-@@ -10,6 +10,7 @@ import { createTalkbackRoute } from "./routes/talkback.mjs";
- import { createSnapshotRoute } from "./routes/snapshot.mjs";
- import { createStoredMediaRoutes } from "./routes/stored-media.mjs";
- import { createStreamRoute } from "./routes/stream.mjs";
+@@ -10,6 +10,7 @@ import { liveFeedOpener } from "./live-feed.mjs";
+ import { loadPrimer, startPrimer } from "./stream-primer.mjs";
+ import { PLACEHOLDER_CODEC, PLACEHOLDER_KEYFRAME } from "./stream-placeholder.mjs";
+ import { openAdts, isNoLiveAudio, isNoAudioEvidence, ADTS_CONTENT_TYPE } from "./live-audio.mjs";
 +import { serveTalk, addressMatcher } from "./talkback-route.mjs";
- 
- export function createHttpHandler(ctx) {
-   const { cfg, SCHEMA_VERSION } = ctx;
-@@ -44,6 +45,9 @@ export function createHttpHandler(ctx) {
-   const snapshot = createSnapshotRoute(ctx);
-   const media = createStoredMediaRoutes(ctx);
-   const stream = createStreamRoute(ctx, shared);
+ import {
+   loadAudioFormat,
+   saveAudioFormat,
+@@ -103,6 +104,9 @@ export function createHttpHandler(ctx) {
+   // A failed session is never reused, but it is not dropped under a request still streaming on it:
+   // such a lease is dropped once its last feed ends (see cleanup).
+   const dropWhenIdle = new WeakSet();
 +  /** The stream client of an open /stream (or /audio) for this camera, or undefined when nobody is watching it. */
 +  const watchedLease = (sn) => openFeeds.get(sn)?.values().next().value?.lease;
 +  const talkAllowed = addressMatcher(cfg?.talkAllow);
  
-   return async function handleHttp(req, res) {
-     const url = new URL(req.url, `http://${req.headers.host}`);
-@@ -109,6 +113,21 @@ export function createHttpHandler(ctx) {
-     if (kind === "recording" && sn) return media.recording(req, res, route);
-     if ((kind === "stream" || kind === "audio") && sn) return stream(req, res, route);
+   /** The persisted image when it was written after `since` and differs from `jpeg`, else undefined. */
+   async function diskCopyNewerThan(file, since, jpeg) {
+@@ -744,6 +748,21 @@ export function createHttpHandler(ctx) {
+       }
+     }
  
 +    // Push-to-talk through the camera's speaker (see talkback-route.mjs).
 +    if (kind === "talk" && sn) {

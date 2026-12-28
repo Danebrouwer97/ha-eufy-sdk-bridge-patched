@@ -1,8 +1,8 @@
-From d416a30652447007f51a9ca181f235df8c023d4c Mon Sep 17 00:00:00 2001
+From 157db8d2ebd0b1bdaea9b080d1acb3d7b3ec3d7b Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 11:37:49 +0000
-Subject: [PATCH 11/11] /events serves the last good list while the station
- doesn't answer
+Subject: [PATCH] /events serves the last good list while the station doesn't
+ answer
 
 A Chime T8020 holding a T8210 doorbell's events never answers the encrypted records query and drops many plaintext
 ones, for hours at a time: all three plaintext asks failed, the station went into its 10-minute backoff, and every
@@ -28,10 +28,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 90 insertions(+), 14 deletions(-)
 
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index 965c2b0..ec96629 100644
+index 5ba06e1..b2cde81 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
-@@ -114,7 +114,12 @@ export function createHttpHandler(ctx) {
+@@ -490,7 +490,12 @@ export function createHttpHandler(ctx) {
          days: Number(url.searchParams.get("days")) || 7,
          count: Number(url.searchParams.get("count")) || 50,
        })) ?? { status: 404, error: "events unavailable" };

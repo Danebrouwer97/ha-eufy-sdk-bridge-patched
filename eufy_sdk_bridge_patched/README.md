@@ -7,8 +7,8 @@ cameras' Connectivity sensors, and **the indoor camera's recordings** (its event
 timeline and playback). It runs instead of the official app, not beside it.
 
 Live sound comes from the official bridge (since 0.8.0, app 0.9.0), as `/audio/<serial>`, a second go2rtc
-source re-encoded to Opus for WebRTC. It plays in real time since go2rtc 1.11.0 (official app 0.10.0 and later), so the
-twelfth patch that worked around go2rtc 1.9's ADTS reader is gone.
+source re-encoded to Opus for WebRTC. The twelfth patch only changes how go2rtc reads it, because go2rtc's own
+reader made it play choppy.
 
 ## Why the patches exist
 
@@ -43,20 +43,18 @@ minus their tests.
 | `src/continuous.mjs`, changed by the sixth and seventh patches | One playback at a time per camera, as a slot every user claims (a clip, a stream, an export). A newer clip takes it over: the running playback is stopped and the bridge waits until the camera's trailing frames have stopped (measured and logged; `PLAYBACK_SETTLE_QUIET_MS` / `PLAYBACK_SETTLE_MAX_MS`), and the new clip gets the rest of the cancelled one's DB-lock turn. A cancelled clip answers 409 `{cancelled: true}`. |
 | `src/playback-export.mjs`, new | `POST /export/<serial>?start=<s>&end=<s>` (at most 30 minutes), `GET /export/<id>`, `GET /export/<id>/file`, `DELETE /export/<id>`: a range of the continuous recording as one mp4. It plays in pieces of at most 90 s, each its own short playback inside the DB lock, joined on keyframes without a re-encode or a lost frame. An export never takes the camera from a clip or stream; it waits and goes on afterwards. |
 | `src/playback-stream.mjs`, `src/mpegts.mjs`, new | `POST /hls/<serial>?start=<s>&speed=1\|4`, then `GET /hls/<serial>/<id>/index.m3u8` and its `.ts` segments, `POST /hls/<serial>/<id>/stop`: the continuous recording as a growing (EVENT) HLS playlist that plays from its first segments, with `EXT-X-PROGRAM-DATE-TIME` per segment. The bridge writes the MPEG-TS itself (no ffmpeg); the camera plays in pieces of at most 20 s and stops while a minute is buffered ahead of the viewer. |
-| `src/http-routes.mjs`, `src/http-util.mjs`, `server.mjs` | Wire the routes in; `serveFileRange` (range requests) in `http-util.mjs`. |
+| `src/http-routes.mjs`, `server.mjs` | Wire the routes in. |
 | `src/device-view.mjs` | Reports param 1131 as `deviceStatus` where a model's own property table leaves it unnamed (`unknown_1131` on a T8210C doorbell and a T8W11C indoor camera under eufy-sdk 0.6.0). The integration only creates a device's Connectivity sensor when `deviceStatus` is present, so without this those two cameras lose it. |
+| `go2rtc-config.mjs`, changed by the twelfth patch | Each camera's `/audio` reaches go2rtc through ffmpeg (`exec:ffmpeg … -f aac -i <url> -c:a aac -b:a 64k -f rtsp {output}`) instead of go2rtc's own ADTS reader. That reader stamps every frame from a 90 kHz wall clock on a 16 kHz track, so the live audio ran 5.6 times faster than real time and played choppy in every consumer, Home Assistant's WebRTC included. ffmpeg stamps by sample count; it re-encodes because it can't copy ADTS into RTSP. |
 | `src/ptz-direct.mjs`, new; `src/ws-server.mjs`, changed by the fifth patch | Pan and tilt on the Indoor Cam C220 (T8W11): it turns but never answers eufy-sdk's answered write, so through the SDK each tap failed after 30 s and queued the next. `device.action` left/right/up/down for that model goes out straight on the session the SDK would use (the live stream's while one runs), with its seal, and isn't waited for. Other cameras and presets are unchanged. |
 
-The bridge's test suite passes with the patches: 646 tests, 83 of them new.
+The bridge's test suite passes with the patches: 480 tests, 83 of them new.
 
 ### Why talk-back doesn't go through go2rtc
 
 go2rtc can pass a microphone backchannel, but not from one go2rtc to another over RTSP. This was
 tested with 1.9.9: the bridge's RTSP server never offers the backchannel track. Home Assistant's own
 go2rtc pulls the bridge over RTSP, so a browser's microphone can't reach the bridge that way.
-
-The official bridge 0.9.0 added its own `POST /talkback/<serial>` with a go2rtc backchannel, but it only
-answers loopback and takes AAC, so Home Assistant can't reach it. `/talk` stays.
 
 Instead, a small Home Assistant integration (`eufy_talk`, kept in the owner's home-setup project) takes microphone audio over
 Home Assistant's websocket and streams it to `/talk`. A Talk button in a dashboard page sends it. The same
