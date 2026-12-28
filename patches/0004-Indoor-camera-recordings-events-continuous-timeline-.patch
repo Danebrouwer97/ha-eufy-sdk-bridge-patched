@@ -1,7 +1,7 @@
-From a9c01bd1268c8b055355be1bab9691cb93b6194a Mon Sep 17 00:00:00 2001
+From eb302d7b31af3a6409d6333fd1e9b7fe0120e8a4 Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 14:06:44 +0000
-Subject: [PATCH 4/5] Indoor camera recordings: events, continuous timeline,
+Subject: [PATCH 04/11] Indoor camera recordings: events, continuous timeline,
  playback, status
 
 A standalone indoor camera (Indoor Cam C220, T8W11) is its own station
@@ -50,35 +50,35 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  server.mjs                  |   2 +
  src/continuous.mjs          | 702 ++++++++++++++++++++++++++++++++++++
- src/http-routes.mjs         |  72 +++-
+ src/http-routes.mjs         |  30 ++
  src/station-events.mjs      | 322 +++++++++++++++--
  test/continuous.test.mjs    | 664 ++++++++++++++++++++++++++++++++++
  test/indoor-events.test.mjs | 342 ++++++++++++++++++
- 6 files changed, 2053 insertions(+), 51 deletions(-)
+ 6 files changed, 2030 insertions(+), 32 deletions(-)
  create mode 100644 src/continuous.mjs
  create mode 100644 test/continuous.test.mjs
  create mode 100644 test/indoor-events.test.mjs
 
 diff --git a/server.mjs b/server.mjs
-index 65b27b6..389fcda 100644
+index 60923c6..b6d6757 100644
 --- a/server.mjs
 +++ b/server.mjs
-@@ -35,6 +35,7 @@ import { createSolix } from "./src/solix.mjs";
+@@ -37,6 +37,7 @@ import { createSolix } from "./src/solix.mjs";
  import { createClips } from "./src/clip.mjs";
  import { createRecordings } from "./src/recordings.mjs";
  import { createStationEvents } from "./src/station-events.mjs";
 +import { createContinuous } from "./src/continuous.mjs";
  import { createRecordingArchive } from "./src/recording-archive.mjs";
+ import { createStationStorage } from "./src/station-storage.mjs";
  import { createHttpHandler } from "./src/http-routes.mjs";
- import { createWsServer } from "./src/ws-server.mjs";
-@@ -86,6 +87,7 @@ Object.assign(
+@@ -91,6 +92,7 @@ Object.assign(
    createClips(ctx),
    createRecordings(ctx),
    createStationEvents(ctx),
 +  createContinuous(ctx),
    createRecordingArchive(ctx),
+   createStationStorage(ctx),
  );
- 
 diff --git a/src/continuous.mjs b/src/continuous.mjs
 new file mode 100644
 index 0000000..9c36a1b
@@ -788,60 +788,13 @@ index 0000000..9c36a1b
 +  return { continuousTimeline, continuousPlayback, recordingStatus, playbackFor };
 +}
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index d471911..a20ca97 100644
+index 040f572..37e58cc 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
-@@ -25,6 +25,30 @@ import { storedThumbnailSeenAt } from "./stored-thumbnail.mjs";
- import { redactSecrets } from "./redact.mjs";
- import { cameraViews, cameraView, requestedView, requestedOutputResolution } from "./camera-views.mjs";
- 
-+/** Serve a file whole or by a byte range (iOS won't play video without range requests). */
-+async function serveFileRange(req, res, file, headers) {
-+  const size = (await fs.promises.stat(file)).size;
-+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
-+  let start = 0;
-+  let end = size - 1;
-+  if (m && (m[1] || m[2])) {
-+    start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
-+    end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
-+    if (start > end || start >= size) {
-+      res.writeHead(416, { "content-range": `bytes */${size}` });
-+      return res.end();
-+    }
-+  }
-+  const partial = !!m && (start > 0 || end < size - 1);
-+  res.writeHead(partial ? 206 : 200, {
-+    "content-length": end - start + 1,
-+    "accept-ranges": "bytes",
-+    ...headers,
-+    ...(partial ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
-+  });
-+  return fs.createReadStream(file, { start, end }).pipe(res);
-+}
-+
- function json(res, code, body) {
-   const s = redactSecrets(JSON.stringify(body));
-   res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) });
-@@ -487,27 +511,37 @@ export function createHttpHandler(ctx) {
-         error: "events unavailable",
-       };
+@@ -137,6 +137,36 @@ export function createHttpHandler(ctx) {
        if (!r.file) return json(res, r.status ?? 404, { error: r.error ?? "no video" });
--      const size = (await fs.promises.stat(r.file)).size;
--      const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
--      let start = 0;
--      let end = size - 1;
--      if (m && (m[1] || m[2])) {
--        start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
--        end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
--        if (start > end || start >= size) {
--          res.writeHead(416, { "content-range": `bytes */${size}` });
--          return res.end();
--        }
--      }
--      const partial = !!m && (start > 0 || end < size - 1);
--      res.writeHead(partial ? 206 : 200, {
-+      return serveFileRange(req, res, r.file, { "content-type": "video/mp4", "cache-control": "max-age=86400" });
-+    }
+       return serveFileRange(req, res, r.file, { "content-type": "video/mp4", "cache-control": "max-age=86400" });
+     }
 +    // A standalone indoor camera's continuous recording: its recorded spans, a clip of any moment of it, and whether
 +    // it is recording at all (see continuous.mjs). Other cameras answer 404 {"error":"unsupported"}.
 +    if (kind === "timeline" && sn) {
@@ -861,24 +814,20 @@ index d471911..a20ca97 100644
 +      })) ?? { status: 404, error: "unsupported" };
 +      if (!r.file) return json(res, r.status ?? 404, { error: r.error ?? "no clip" });
 +      return serveFileRange(req, res, r.file, {
-         "content-type": "video/mp4",
--        "content-length": end - start + 1,
--        "accept-ranges": "bytes",
--        "cache-control": "max-age=86400",
--        ...(partial ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
++        "content-type": "video/mp4",
 +        "cache-control": "private, max-age=600",
 +        "x-clip-start": String(r.start),
 +        "x-clip-end": String(r.end),
 +        "access-control-expose-headers": "X-Clip-Start, X-Clip-End",
-       });
--      return fs.createReadStream(r.file, { start, end }).pipe(res);
++      });
 +    }
 +    if (kind === "recording-status" && sn) {
 +      const r = (await ctx.recordingStatus?.(sn)) ?? { status: 404, error: "unsupported" };
 +      return json(res, r.status, r.status === 200 ? r.body : { error: r.error });
-     }
-     // The recording a HomeBase 2 stored for this camera's latest detection, as an mp4 (see clip.mjs).
-     if (kind === "clip" && sn) {
++    }
+     if (kind === "clip" && sn) return media.clip(req, res, route);
+     if (kind === "recordings" && sn) return media.recordings(req, res, route);
+     if (kind === "recording" && sn) return media.recording(req, res, route);
 diff --git a/src/station-events.mjs b/src/station-events.mjs
 index 9bbed9f..e54c572 100644
 --- a/src/station-events.mjs

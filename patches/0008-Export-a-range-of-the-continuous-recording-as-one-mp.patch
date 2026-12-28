@@ -1,8 +1,8 @@
-From 1c92d196dc0f13570d969e8637f81f36145d3ebd Mon Sep 17 00:00:00 2001
+From e1296bd83e527717805dad71c4e339fb9c8e1f5f Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 18:12:24 +0100
-Subject: [PATCH 8/9] Export a range of the continuous recording as one mp4, as
- a job
+Subject: [PATCH 08/11] Export a range of the continuous recording as one mp4,
+ as a job
 
 POST /export/<sn>?start&end starts a job (at most 30 minutes of footage, ending in
 the past, one per camera); GET /export/<id> answers its progress, GET
@@ -31,30 +31,30 @@ few seconds.
  create mode 100644 test/playback-export.test.mjs
 
 diff --git a/server.mjs b/server.mjs
-index 389fcda..7326be9 100644
+index b6d6757..1188443 100644
 --- a/server.mjs
 +++ b/server.mjs
-@@ -36,6 +36,7 @@ import { createClips } from "./src/clip.mjs";
+@@ -38,6 +38,7 @@ import { createClips } from "./src/clip.mjs";
  import { createRecordings } from "./src/recordings.mjs";
  import { createStationEvents } from "./src/station-events.mjs";
  import { createContinuous } from "./src/continuous.mjs";
 +import { createExports } from "./src/playback-export.mjs";
  import { createRecordingArchive } from "./src/recording-archive.mjs";
+ import { createStationStorage } from "./src/station-storage.mjs";
  import { createHttpHandler } from "./src/http-routes.mjs";
- import { createWsServer } from "./src/ws-server.mjs";
-@@ -88,6 +89,7 @@ Object.assign(
+@@ -93,6 +94,7 @@ Object.assign(
    createRecordings(ctx),
    createStationEvents(ctx),
    createContinuous(ctx),
 +  createExports(ctx),
    createRecordingArchive(ctx),
+   createStationStorage(ctx),
  );
- 
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index 0637fe1..ba2ec66 100644
+index 49b3001..1abd154 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
-@@ -541,6 +541,37 @@ export function createHttpHandler(ctx) {
+@@ -165,6 +165,37 @@ export function createHttpHandler(ctx) {
          "access-control-expose-headers": "X-Clip-Start, X-Clip-End",
        });
      }

@@ -1,45 +1,16 @@
-diff --git a/go2rtc-config.mjs b/go2rtc-config.mjs
-index e9eba39..b2914e8 100644
---- a/go2rtc-config.mjs
-+++ b/go2rtc-config.mjs
-@@ -32,6 +32,15 @@ function videoParams(cfg, sn) {
-   return `#video=h264${size}${RATE_CAP}`;
- }
- 
-+// How a camera's live audio (the bridge's /audio, raw ADTS AAC) reaches go2rtc: ffmpeg reads it and publishes
-+// it to go2rtc over RTSP, re-encoded to AAC at the camera's own rate and channels. go2rtc 1.9's own ADTS reader
-+// (a plain http source, and the adts pipe its ffmpeg: sources use for AAC) stamps every frame from a 90 kHz wall
-+// clock on a track it declares at the camera's rate, 16 kHz: the audio ran 5.6 times faster than real time and
-+// played choppy. ffmpeg stamps by sample count. It re-encodes because ffmpeg can't copy ADTS into RTSP ("AAC with
-+// no global headers"); 16 kHz mono costs next to nothing.
-+const audioSource = (url) =>
-+  `exec:ffmpeg -hide_banner -v error -fflags nobuffer -f aac -i ${url} -c:a aac -b:a 64k -f rtsp {output}`;
-+
- // Models whose raw feed codec is known, so ffmpeg is told the format instead of probing for it.
- const H264_MODELS = ["T8400", "T8410"];
- const HEVC_MODELS = ["T8170"]; // SoloCam S340 (verified HEVC Annex-B)
-@@ -77,7 +86,7 @@ export async function writeGo2rtcConfig(cfg, devices) {
-       const audioPath = view.stream.replace(/^\/stream\//, "/audio/");
-       lines.push(`  ${view.id}:`);
-       lines.push(`    - ffmpeg:${base}${view.stream}${video}#async${input}`);
--      lines.push(`    - ${base}${audioPath}`);
-+      lines.push(`    - ${audioSource(base + audioPath)}`);
-       lines.push(`    - ffmpeg:${view.id}#audio=opus#raw=-af asetpts=N/SR/TB`);
-     }
-   }
 diff --git a/server.mjs b/server.mjs
-index be4b20c..9124742 100644
+index fa2a6b8..e0f6ef7 100644
 --- a/server.mjs
 +++ b/server.mjs
 @@ -7,6 +7,7 @@
  //   HTTP  :PORT/clip/<sn>      the latest detection's recording, as an mp4 (HomeBase 2)
- //   HTTP  :PORT/recordings/<sn>          a camera's recordings today (HomeBase 3)
+ //   HTTP  :PORT/recordings/<sn>          a camera's recordings today, or on ?day=YYYY-MM-DD (HomeBase 3)
  //   HTTP  :PORT/recording/<sn>/<name>    one stored recording, as an mp4
 +//   HTTP  :PORT/hls/<sn>/...             the continuous recording as a growing HLS playlist (indoor camera)
  //   HTTP  :PORT/healthz        liveness + auth state + which cameras are streaming
  //
  // This file is just the WIRING. Each concern lives in src/: config, the SDK client, the shared runtime
-@@ -34,6 +35,10 @@ import { createBoot } from "./src/boot.mjs";
+@@ -36,6 +37,10 @@ import { createLockActivity } from "./src/lock-activity.mjs";
  import { createSolix } from "./src/solix.mjs";
  import { createClips } from "./src/clip.mjs";
  import { createRecordings } from "./src/recordings.mjs";
@@ -48,9 +19,9 @@ index be4b20c..9124742 100644
 +import { createExports } from "./src/playback-export.mjs";
 +import { createPlaybackStreams } from "./src/playback-stream.mjs";
  import { createRecordingArchive } from "./src/recording-archive.mjs";
+ import { createStationStorage } from "./src/station-storage.mjs";
  import { createHttpHandler } from "./src/http-routes.mjs";
- import { createWsServer } from "./src/ws-server.mjs";
-@@ -84,6 +89,10 @@ Object.assign(
+@@ -89,6 +94,10 @@ Object.assign(
    createSolix(ctx),
    createClips(ctx),
    createRecordings(ctx),
@@ -59,22 +30,22 @@ index be4b20c..9124742 100644
 +  createExports(ctx),
 +  createPlaybackStreams(ctx),
    createRecordingArchive(ctx),
+   createStationStorage(ctx),
  );
- 
-@@ -148,6 +157,8 @@ async function shutdown() {
-   clearTimeout(timers.recordingsMidnight);
-   timers.recordings = timers.recordingsMidnight = null; // a sweep still finishing plans no further read
+@@ -155,6 +164,8 @@ async function shutdown() {
+   timers.stationStorage = null; // a read still finishing plans no retry
    flags.go2rtcProc?.kill();
+   await ctx.stopLockActivity();
 +  await ctx.stopPlaybackStreams?.(); // each camera playback gets its stop
 +  await ctx.playbackSlots?.stopAll?.(); // and the clips and export pieces still playing
    await closeStreamClients();
    await ctx.stopSolix?.();
    await eufy.disconnect?.();
 diff --git a/src/config.mjs b/src/config.mjs
-index 0db2166..a940d65 100644
+index e633e68..7ec8283 100644
 --- a/src/config.mjs
 +++ b/src/config.mjs
-@@ -96,6 +96,9 @@ export function loadConfig(env = process.env) {
+@@ -95,6 +95,9 @@ export function loadConfig(env = process.env) {
      go2rtcRtspPort: positiveInt(env.GO2RTC_RTSP_PORT) ?? 8554,
      go2rtcWebrtcPort: positiveInt(env.GO2RTC_WEBRTC_PORT) ?? 8555,
      selfHost: env.BRIDGE_SELF_HOST || "127.0.0.1",
@@ -84,7 +55,7 @@ index 0db2166..a940d65 100644
      // Cloud poll interval (ms). Unset → the SDK default (600000 = 10 min). Changeable live via the
      // config.set WS command. 0 disables polling.
      pollMs: env.EUFY_POLL_MS ? Number(env.EUFY_POLL_MS) : undefined,
-@@ -262,5 +265,22 @@ export function loadConfig(env = process.env) {
+@@ -274,5 +277,22 @@ export function loadConfig(env = process.env) {
      PUSH_STALL_MS,
      SUSPEND_RELEASE_MS,
      STREAM_FAIL_BACKOFF_MAX_MS,
@@ -1109,12 +1080,12 @@ index 0000000..de5c565
 +  };
 +}
 diff --git a/src/device-view.mjs b/src/device-view.mjs
-index a15180b..791b4ed 100644
+index 1285a25..708e06c 100644
 --- a/src/device-view.mjs
 +++ b/src/device-view.mjs
-@@ -91,6 +91,10 @@ export function createDeviceView(ctx) {
+@@ -115,6 +115,10 @@ export function createDeviceView(ctx) {
    function propertyState(dev) {
-     const out = {};
+     const out = { ...ctx.stationStorageState?.(dev.sn) };
      for (const [name, pv] of Object.entries(dev.getProperties())) out[name] = pv.value;
 +    // Param 1131 is deviceStatus in the SDK's general table, but some models' own tables leave it unnamed
 +    // (T8210C, T8W11C: `unknown_1131`). Report it under its name too, so a host keying on
@@ -1124,62 +1095,38 @@ index a15180b..791b4ed 100644
    }
  
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index 653f20b..b2cde81 100644
+index c8fbd84..ec96629 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
-@@ -10,6 +10,7 @@ import { liveFeedOpener } from "./live-feed.mjs";
- import { loadPrimer, startPrimer } from "./stream-primer.mjs";
- import { PLACEHOLDER_CODEC, PLACEHOLDER_KEYFRAME } from "./stream-placeholder.mjs";
- import { openAdts, isNoLiveAudio, isNoAudioEvidence, ADTS_CONTENT_TYPE } from "./live-audio.mjs";
+@@ -4,12 +4,13 @@
+ // request handler; server.mjs wraps it in http.createServer.
+ // The routes themselves live in routes/; this module parses the URL once and dispatches.
+ import { cameraView, requestedView, requestedOutputResolution } from "./camera-views.mjs";
+-import { json, html, statusPage } from "./http-util.mjs";
++import { json, html, statusPage, serveFileRange } from "./http-util.mjs";
+ import { createStreamClients } from "./routes/stream-clients.mjs";
+ import { createTalkbackRoute } from "./routes/talkback.mjs";
+ import { createSnapshotRoute } from "./routes/snapshot.mjs";
+ import { createStoredMediaRoutes } from "./routes/stored-media.mjs";
+ import { createStreamRoute } from "./routes/stream.mjs";
 +import { serveTalk, addressMatcher } from "./talkback-route.mjs";
- import {
-   loadAudioFormat,
-   saveAudioFormat,
-@@ -24,6 +25,30 @@ import { storedThumbnailSeenAt } from "./stored-thumbnail.mjs";
- import { redactSecrets } from "./redact.mjs";
- import { cameraViews, cameraView, requestedView, requestedOutputResolution } from "./camera-views.mjs";
  
-+/** Serve a file whole or by a byte range (iOS won't play video without range requests). */
-+async function serveFileRange(req, res, file, headers) {
-+  const size = (await fs.promises.stat(file)).size;
-+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
-+  let start = 0;
-+  let end = size - 1;
-+  if (m && (m[1] || m[2])) {
-+    start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
-+    end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
-+    if (start > end || start >= size) {
-+      res.writeHead(416, { "content-range": `bytes */${size}` });
-+      return res.end();
-+    }
-+  }
-+  const partial = !!m && (start > 0 || end < size - 1);
-+  res.writeHead(partial ? 206 : 200, {
-+    "content-length": end - start + 1,
-+    "accept-ranges": "bytes",
-+    ...headers,
-+    ...(partial ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
-+  });
-+  return fs.createReadStream(file, { start, end }).pipe(res);
-+}
-+
- function json(res, code, body) {
-   const s = redactSecrets(JSON.stringify(body));
-   res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) });
-@@ -103,6 +128,9 @@ export function createHttpHandler(ctx) {
-   // A failed session is never reused, but it is not dropped under a request still streaming on it:
-   // such a lease is dropped once its last feed ends (see cleanup).
-   const dropWhenIdle = new WeakSet();
+ export function createHttpHandler(ctx) {
+   const { cfg, SCHEMA_VERSION } = ctx;
+@@ -44,6 +45,9 @@ export function createHttpHandler(ctx) {
+   const snapshot = createSnapshotRoute(ctx);
+   const media = createStoredMediaRoutes(ctx);
+   const stream = createStreamRoute(ctx, shared);
 +  /** The stream client of an open /stream (or /audio) for this camera, or undefined when nobody is watching it. */
 +  const watchedLease = (sn) => openFeeds.get(sn)?.values().next().value?.lease;
 +  const talkAllowed = addressMatcher(cfg?.talkAllow);
  
-   /** The persisted image when it was written after `since` and differs from `jpeg`, else undefined. */
-   async function diskCopyNewerThan(file, since, jpeg) {
-@@ -456,6 +484,122 @@ export function createHttpHandler(ctx) {
-       }
-     }
- 
+   return async function handleHttp(req, res) {
+     const url = new URL(req.url, `http://${req.headers.host}`);
+@@ -104,11 +108,142 @@ export function createHttpHandler(ctx) {
+     if (kind === "snapshot" && sn) return snapshot(req, res, route);
+     if (kind === "last-screen" && sn) return media.lastScreen(req, res, route);
+     if (kind === "event-image" && sn) return media.eventImage(req, res, route);
 +    // A camera's recorded events (newest first) and each event's picture, from its station (see station-events.mjs).
 +    if (kind === "events" && sn) {
 +      const r = (await ctx.listEvents?.(sn, {
@@ -1296,12 +1243,10 @@ index 653f20b..b2cde81 100644
 +      const r = (await ctx.recordingStatus?.(sn)) ?? { status: 404, error: "unsupported" };
 +      return json(res, r.status, r.status === 200 ? r.body : { error: r.error });
 +    }
-     // The recording a HomeBase 2 stored for this camera's latest detection, as an mp4 (see clip.mjs).
-     if (kind === "clip" && sn) {
-       const clip = (await ctx.clipFor?.(sn)) ?? { status: 404, error: "clips unavailable" };
-@@ -744,6 +888,21 @@ export function createHttpHandler(ctx) {
-       }
-     }
+     if (kind === "clip" && sn) return media.clip(req, res, route);
+     if (kind === "recordings" && sn) return media.recordings(req, res, route);
+     if (kind === "recording" && sn) return media.recording(req, res, route);
+     if ((kind === "stream" || kind === "audio") && sn) return stream(req, res, route);
  
 +    // Push-to-talk through the camera's speaker (see talkback-route.mjs).
 +    if (kind === "talk" && sn) {
@@ -1321,18 +1266,44 @@ index 653f20b..b2cde81 100644
      return json(res, 404, { error: "not found" });
    };
  }
-diff --git a/src/live-audio.mjs b/src/live-audio.mjs
-index b2083c2..6f8fe6e 100644
---- a/src/live-audio.mjs
-+++ b/src/live-audio.mjs
-@@ -1,5 +1,5 @@
--// Live audio for /audio/<sn>: the camera's AAC-LC as a raw ADTS byte stream, which go2rtc reads as a second
--// source next to /stream's video.
-+// Live audio for /audio/<sn>: the camera's AAC-LC as a raw ADTS byte stream, which ffmpeg re-encodes into
-+// go2rtc as a second source next to /stream's video.
- //
- // /stream can't carry it: openReadable() is video-only by the SDK's contract (audio is never interleaved
- // into raw Annex-B). live() is the SDK's audio egress, and it joins the SAME shared pull as /stream, so
+diff --git a/src/http-util.mjs b/src/http-util.mjs
+index 5db27f1..778c275 100644
+--- a/src/http-util.mjs
++++ b/src/http-util.mjs
+@@ -1,4 +1,5 @@
+ // Small response/stream helpers shared by the HTTP routes (see http-routes.mjs and routes/).
++import fs from "node:fs";
+ import { redactSecrets } from "./redact.mjs";
+ 
+ export function json(res, code, body) {
+@@ -107,3 +108,27 @@ export function firstChunk(feed, res) {
+     feed.on("data", onData);
+   });
+ }
++
++/** Serve a file whole or by a byte range (iOS won't play video without range requests). */
++export async function serveFileRange(req, res, file, headers) {
++  const size = (await fs.promises.stat(file)).size;
++  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
++  let start = 0;
++  let end = size - 1;
++  if (m && (m[1] || m[2])) {
++    start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
++    end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
++    if (start > end || start >= size) {
++      res.writeHead(416, { "content-range": `bytes */${size}` });
++      return res.end();
++    }
++  }
++  const partial = !!m && (start > 0 || end < size - 1);
++  res.writeHead(partial ? 206 : 200, {
++    "content-length": end - start + 1,
++    "accept-ranges": "bytes",
++    ...headers,
++    ...(partial ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
++  });
++  return fs.createReadStream(file, { start, end }).pipe(res);
++}
 diff --git a/src/mpegts.mjs b/src/mpegts.mjs
 new file mode 100644
 index 0000000..3d06fef
@@ -3471,21 +3442,21 @@ index 0000000..0fe695d
 +  });
 +}
 diff --git a/src/ws-server.mjs b/src/ws-server.mjs
-index 8f4abc3..0fe587f 100644
+index 81939b4..891b7d8 100644
 --- a/src/ws-server.mjs
 +++ b/src/ws-server.mjs
-@@ -8,6 +8,7 @@ import { SOLIX_CONTROLS, SOLIX_DISABLED } from "./solix.mjs";
- import { redactSecrets } from "./redact.mjs";
+@@ -9,6 +9,7 @@ import { redactSecrets } from "./redact.mjs";
  import { cameraViews, cameraView, validView } from "./camera-views.mjs";
  import { takeScreenshot } from "./screenshot.mjs";
+ import { createSirenActions } from "./siren-action.mjs";
 +import { rotateRequest, sendDirectPtz } from "./ptz-direct.mjs";
  
  // Commands that require an authenticated eufy session — gated in one place before dispatch. (auth.* and
  // solix.* run before this gate, so a client can drive 2FA/captcha and Solix while eufy is still pending.)
-@@ -187,6 +188,15 @@ export function createWsServer(ctx, httpServer) {
-           const dev = await eufy.getDevice(msg.sn);
+@@ -229,6 +230,15 @@ export function createWsServer(ctx, httpServer) {
            // Capability surfaces that expose actions. Add more accessors here as needed.
            const ptz = dev.ptz?.();
+           const siren = dev.siren?.();
 +          // Pan/tilt on a camera that turns but never answers the write goes out unanswered (ptz-direct.mjs):
 +          // through the SDK each tap failed after 30 s and queued the next behind it.
 +          if (!action.includes(".") && rotateRequest(action) && typeof ptz?.[action] === "function") {
