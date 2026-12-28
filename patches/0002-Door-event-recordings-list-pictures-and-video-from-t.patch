@@ -1,8 +1,8 @@
-From d04eabd8de8e51a1ccb8fff3ce37cbde0f5ccd01 Mon Sep 17 00:00:00 2001
+From 9644033acaa6dd387ccaa081aa76849fac311015 Mon Sep 17 00:00:00 2001
 From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 15:06:29 +0000
-Subject: [PATCH 2/5] Door event recordings: list, pictures and video from the
- station
+Subject: [PATCH 02/11] Door event recordings: list, pictures and video from
+ the station
 
 GET /events/<sn>?days=7 lists a camera's recorded events (newest first:
 start, end, length, ring/person/motion) from its station's own database;
@@ -17,41 +17,51 @@ This is not recordings.mjs (/recordings): that lists a HomeBase 3's
 recordings of the current day by name.
 ---
  server.mjs                   |   2 +
- src/http-routes.mjs          |  49 +++++
+ src/http-routes.mjs          |  31 ++-
+ src/http-util.mjs            |  25 +++
  src/station-events.mjs       | 381 +++++++++++++++++++++++++++++++++++
  test/station-events.test.mjs | 186 +++++++++++++++++
- 4 files changed, 618 insertions(+)
+ 5 files changed, 624 insertions(+), 1 deletion(-)
  create mode 100644 src/station-events.mjs
  create mode 100644 test/station-events.test.mjs
 
 diff --git a/server.mjs b/server.mjs
-index be4b20c..65b27b6 100644
+index fa2a6b8..60923c6 100644
 --- a/server.mjs
 +++ b/server.mjs
-@@ -34,6 +34,7 @@ import { createBoot } from "./src/boot.mjs";
+@@ -36,6 +36,7 @@ import { createLockActivity } from "./src/lock-activity.mjs";
  import { createSolix } from "./src/solix.mjs";
  import { createClips } from "./src/clip.mjs";
  import { createRecordings } from "./src/recordings.mjs";
 +import { createStationEvents } from "./src/station-events.mjs";
  import { createRecordingArchive } from "./src/recording-archive.mjs";
+ import { createStationStorage } from "./src/station-storage.mjs";
  import { createHttpHandler } from "./src/http-routes.mjs";
- import { createWsServer } from "./src/ws-server.mjs";
-@@ -84,6 +85,7 @@ Object.assign(
+@@ -89,6 +90,7 @@ Object.assign(
    createSolix(ctx),
    createClips(ctx),
    createRecordings(ctx),
 +  createStationEvents(ctx),
    createRecordingArchive(ctx),
+   createStationStorage(ctx),
  );
- 
 diff --git a/src/http-routes.mjs b/src/http-routes.mjs
-index 1d29980..d471911 100644
+index 65d7f6b..040f572 100644
 --- a/src/http-routes.mjs
 +++ b/src/http-routes.mjs
-@@ -460,6 +460,55 @@ export function createHttpHandler(ctx) {
-       }
-     }
- 
+@@ -4,7 +4,7 @@
+ // request handler; server.mjs wraps it in http.createServer.
+ // The routes themselves live in routes/; this module parses the URL once and dispatches.
+ import { cameraView, requestedView, requestedOutputResolution } from "./camera-views.mjs";
+-import { json, html, statusPage } from "./http-util.mjs";
++import { json, html, statusPage, serveFileRange } from "./http-util.mjs";
+ import { createStreamClients } from "./routes/stream-clients.mjs";
+ import { createTalkbackRoute } from "./routes/talkback.mjs";
+ import { createSnapshotRoute } from "./routes/snapshot.mjs";
+@@ -108,6 +108,35 @@ export function createHttpHandler(ctx) {
+     if (kind === "snapshot" && sn) return snapshot(req, res, route);
+     if (kind === "last-screen" && sn) return media.lastScreen(req, res, route);
+     if (kind === "event-image" && sn) return media.eventImage(req, res, route);
 +    // A camera's recorded events (newest first) and each event's picture, from its station (see station-events.mjs).
 +    if (kind === "events" && sn) {
 +      const r = (await ctx.listEvents?.(sn, {
@@ -79,31 +89,49 @@ index 1d29980..d471911 100644
 +        error: "events unavailable",
 +      };
 +      if (!r.file) return json(res, r.status ?? 404, { error: r.error ?? "no video" });
-+      const size = (await fs.promises.stat(r.file)).size;
-+      const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
-+      let start = 0;
-+      let end = size - 1;
-+      if (m && (m[1] || m[2])) {
-+        start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
-+        end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
-+        if (start > end || start >= size) {
-+          res.writeHead(416, { "content-range": `bytes */${size}` });
-+          return res.end();
-+        }
-+      }
-+      const partial = !!m && (start > 0 || end < size - 1);
-+      res.writeHead(partial ? 206 : 200, {
-+        "content-type": "video/mp4",
-+        "content-length": end - start + 1,
-+        "accept-ranges": "bytes",
-+        "cache-control": "max-age=86400",
-+        ...(partial ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
-+      });
-+      return fs.createReadStream(r.file, { start, end }).pipe(res);
++      return serveFileRange(req, res, r.file, { "content-type": "video/mp4", "cache-control": "max-age=86400" });
 +    }
-     // The recording a HomeBase 2 stored for this camera's latest detection, as an mp4 (see clip.mjs).
-     if (kind === "clip" && sn) {
-       const clip = (await ctx.clipFor?.(sn)) ?? { status: 404, error: "clips unavailable" };
+     if (kind === "clip" && sn) return media.clip(req, res, route);
+     if (kind === "recordings" && sn) return media.recordings(req, res, route);
+     if (kind === "recording" && sn) return media.recording(req, res, route);
+diff --git a/src/http-util.mjs b/src/http-util.mjs
+index 5db27f1..778c275 100644
+--- a/src/http-util.mjs
++++ b/src/http-util.mjs
+@@ -1,4 +1,5 @@
+ // Small response/stream helpers shared by the HTTP routes (see http-routes.mjs and routes/).
++import fs from "node:fs";
+ import { redactSecrets } from "./redact.mjs";
+ 
+ export function json(res, code, body) {
+@@ -107,3 +108,27 @@ export function firstChunk(feed, res) {
+     feed.on("data", onData);
+   });
+ }
++
++/** Serve a file whole or by a byte range (iOS won't play video without range requests). */
++export async function serveFileRange(req, res, file, headers) {
++  const size = (await fs.promises.stat(file)).size;
++  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
++  let start = 0;
++  let end = size - 1;
++  if (m && (m[1] || m[2])) {
++    start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
++    end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
++    if (start > end || start >= size) {
++      res.writeHead(416, { "content-range": `bytes */${size}` });
++      return res.end();
++    }
++  }
++  const partial = !!m && (start > 0 || end < size - 1);
++  res.writeHead(partial ? 206 : 200, {
++    "content-length": end - start + 1,
++    "accept-ranges": "bytes",
++    ...headers,
++    ...(partial ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
++  });
++  return fs.createReadStream(file, { start, end }).pipe(res);
++}
 diff --git a/src/station-events.mjs b/src/station-events.mjs
 new file mode 100644
 index 0000000..9bbed9f
