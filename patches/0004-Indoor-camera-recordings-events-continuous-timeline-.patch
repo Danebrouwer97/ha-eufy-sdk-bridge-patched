@@ -1,4 +1,4 @@
-From eb302d7b31af3a6409d6333fd1e9b7fe0120e8a4 Mon Sep 17 00:00:00 2001
+From 2f68bf78e5ad58363a9c749109b462fb619e9482 Mon Sep 17 00:00:00 2001
 From: Danebrouwer97 <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 14:06:44 +0000
 Subject: [PATCH 04/11] Indoor camera recordings: events, continuous timeline,

@@ -1,4 +1,4 @@
-From 21ab5bd6a166b1d9b891408829f2f7cca94626b0 Mon Sep 17 00:00:00 2001
+From 3c9d9d8ed0b3a3efd76fb61b69943a1b004b6c8b Mon Sep 17 00:00:00 2001
 From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 15:21:26 +0000
 Subject: [PATCH 03/11] Report param 1131 as deviceStatus where a model's table
