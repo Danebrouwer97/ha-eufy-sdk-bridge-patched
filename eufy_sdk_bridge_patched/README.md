@@ -45,9 +45,10 @@ minus their tests.
 | `src/playback-stream.mjs`, `src/mpegts.mjs`, new | `POST /hls/<serial>?start=<s>&speed=1\|4`, then `GET /hls/<serial>/<id>/index.m3u8` and its `.ts` segments, `POST /hls/<serial>/<id>/stop`: the continuous recording as a growing (EVENT) HLS playlist that plays from its first segments, with `EXT-X-PROGRAM-DATE-TIME` per segment. The bridge writes the MPEG-TS itself (no ffmpeg); the camera plays in pieces of at most 20 s and stops while a minute is buffered ahead of the viewer. |
 | `src/http-routes.mjs`, `src/http-util.mjs`, `server.mjs` | Wire the routes in; `serveFileRange` (range requests) in `http-util.mjs`. |
 | `src/device-view.mjs` | Reports param 1131 as `deviceStatus` where a model's own property table leaves it unnamed (`unknown_1131` on a T8210C doorbell and a T8W11C indoor camera under eufy-sdk 0.6.0). The integration only creates a device's Connectivity sensor when `deviceStatus` is present, so without this those two cameras lose it. |
+| `src/sealed-audio.mjs`, new; `src/client.mjs`, changed by the twelfth patch | Live sound from the Indoor Cam C220 (T8W11). It seals each audio frame as eufy-sdk opens one (AES-256-GCM under the latest keyframe's media key, `tag ‖ nonce ‖ ciphertext` after the 16-byte header), but its length field counts tag, nonce and ciphertext, so the SDK passed the ciphertext on as AAC and `/audio` answered 404 (official issue #307). The bridge wraps the SDK's `LiveStream.audioPayload`: an aac-lc frame that isn't ADTS and whose length covers the rest is opened in that layout; a frame that doesn't open keeps the SDK's answer. |
 | `src/ptz-direct.mjs`, new; `src/ws-server.mjs`, changed by the fifth patch | Pan and tilt on the Indoor Cam C220 (T8W11): it turns but never answers eufy-sdk's answered write, so through the SDK each tap failed after 30 s and queued the next. `device.action` left/right/up/down for that model goes out straight on the session the SDK would use (the live stream's while one runs), with its seal, and isn't waited for. Other cameras and presets are unchanged. |
 
-The bridge's test suite passes with the patches: 646 tests, 83 of them new.
+The bridge's test suite passes with the patches: 649 tests, 86 of them new.
 
 ### Why talk-back doesn't go through go2rtc
 

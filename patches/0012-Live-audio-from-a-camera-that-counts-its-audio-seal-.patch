@@ -1,0 +1,159 @@
+From f374a37a4e04f3ecde2835f78d6439f4f208d1e2 Mon Sep 17 00:00:00 2001
+From: Dane Brouwer <27723770+Danebrouwer97@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 22:12:10 +0000
+Subject: [PATCH] Live audio from a camera that counts its audio seal in the
+ frame length
+
+The Indoor Cam C220 (T8W11, its own station) seals each live audio frame the way eufy-sdk opens one:
+header(16), tag(16), nonce(12), ciphertext, AES-256-GCM under the latest keyframe's media key with AAD
+"eufy security". But the header's first word is the length of everything after the header, not of the
+ciphertext alone, so the SDK's isSealedAudio doesn't take it as sealed and passes the ciphertext on as
+aac-lc. Since eufy-sdk 0.7.0 offered this camera's stream the P-256 key, /audio served noise, and since
+#318 it answers 404 "the first audio frame has no AAC-LC ADTS header". This is #307.
+
+src/sealed-audio.mjs wraps LiveStream.prototype.audioPayload: an aac-lc frame on a stream with a media
+decoder, whose payload is not ADTS and whose first word covers the rest of the frame, is opened in that
+layout. A frame that doesn't open keeps the SDK's answer; before the first keyframe gives a key it is
+dropped, as the SDK drops its own sealed frames then. client.mjs installs it next to the SDK import.
+
+Checked on 60 frames captured from a C220 on bridge 0.10.0 (eufy-sdk 0.8.0): all opened under the stream's
+media key into ADTS AAC-LC 16 kHz mono, 3.84 s that ffmpeg decodes without an error. The proper fix is in
+eufy-sdk's isSealedAudio/openSealedAudio; this goes once that has it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.mjs             |  6 +++-
+ src/sealed-audio.mjs       | 56 ++++++++++++++++++++++++++++++++++++++
+ test/sealed-audio.test.mjs | 43 +++++++++++++++++++++++++++++
+ 3 files changed, 104 insertions(+), 1 deletion(-)
+ create mode 100644 src/sealed-audio.mjs
+ create mode 100644 test/sealed-audio.test.mjs
+
+diff --git a/src/client.mjs b/src/client.mjs
+index 5eb0638..aeaab3e 100644
+--- a/src/client.mjs
++++ b/src/client.mjs
+@@ -1,7 +1,11 @@
+ // Construct the one EufyMega SDK client the bridge logs in with. Kept tiny and dependency-light so the
+ // heavier modules depend on the instance via `ctx.eufy`, not on how it was built. Event wiring that
+ // needs other modules (error → session recovery, push liveness) lives in server.mjs, after ctx is whole.
+-import { EufyMega, FileSessionStore, FileFcmStore, ConsoleLogger } from "@mega-yfue/eufy-sdk";
++import { EufyMega, FileSessionStore, FileFcmStore, ConsoleLogger, LiveStream } from "@mega-yfue/eufy-sdk";
++import { installSealedAudioFix } from "./sealed-audio.mjs";
++
++// The C220 counts its audio seal in the frame length; eufy-sdk misses it (see sealed-audio.mjs).
++installSealedAudioFix(LiveStream);
+ 
+ /**
+  * The high-intent events BRIDGE_PREWARM=1 opens a camera's session on, by their SDK `DeviceEventMap`
+diff --git a/src/sealed-audio.mjs b/src/sealed-audio.mjs
+new file mode 100644
+index 0000000..d3bf89a
+--- /dev/null
++++ b/src/sealed-audio.mjs
+@@ -0,0 +1,56 @@
++// Live audio from a camera whose sealed audio frames count their seal in the frame's length field.
++//
++// eufy-sdk opens a sealed live audio frame as `header(16) ‖ tag(16) ‖ nonce(12) ‖ ciphertext`, AES-256-GCM under the
++// media key of the latest keyframe, with AAD "eufy security", where the header's first word is the ciphertext's
++// length (`isSealedAudio`). The Indoor Cam C220 (T8W11, its own station, on a stream that offered the P-256 key)
++// seals its frames the same way, but its first word is the length of everything after the header: tag, nonce and
++// ciphertext. The SDK doesn't take such a frame as sealed and passes the ciphertext on as `aac-lc`, so /audio
++// served noise, and since bridge 0.10.0 (#318) answers 404 (official bridge issue #307).
++//
++// installSealedAudioFix wraps LiveStream.prototype.audioPayload: an aac-lc frame on a stream with a media decoder
++// whose payload is not ADTS and whose first word covers the rest of the frame is opened in that layout. A frame
++// that doesn't open keeps the SDK's answer, so a frame in any other layout is untouched. Before the first
++// keyframe gives a media key such a frame is dropped, as the SDK drops its own sealed frames then.
++import { createDecipheriv } from "node:crypto";
++
++const HEADER = 16;
++const TAG = 16;
++const NONCE = 12;
++const TYPE_OFFSET = 5; // the SDK's AUDIO_TYPE_OFFSET; 0 is aac-lc
++const AAD = Buffer.from("eufy security");
++
++const isAdts = (b) => !!b && b.length >= 2 && b[0] === 0xff && (b[1] & 0xf0) === 0xf0;
++
++/** Whether `frame` could be a sealed aac-lc frame whose first word counts tag, nonce and ciphertext. */
++export function isFullLengthSealed(frame) {
++  if (!frame || frame.length <= HEADER + TAG + NONCE) return false;
++  if (frame[TYPE_OFFSET] !== 0) return false;
++  return frame.readUInt32LE(0) === frame.length - HEADER && !isAdts(frame.subarray(HEADER));
++}
++
++/** The plaintext of a frame in that layout, or undefined when it doesn't open under `mediaKey`. */
++export function openFullLengthSealed(frame, mediaKey) {
++  try {
++    const d = createDecipheriv("aes-256-gcm", mediaKey, frame.subarray(HEADER + TAG, HEADER + TAG + NONCE));
++    d.setAAD(AAD);
++    d.setAuthTag(frame.subarray(HEADER, HEADER + TAG));
++    return Buffer.concat([d.update(frame.subarray(HEADER + TAG + NONCE)), d.final()]);
++  } catch {
++    return undefined;
++  }
++}
++
++/** Wrap `LiveStream.prototype.audioPayload` once (see the top of this file). */
++export function installSealedAudioFix(LiveStream) {
++  const proto = LiveStream?.prototype;
++  if (!proto || typeof proto.audioPayload !== "function" || proto.audioPayload.sealedAudioFix) return;
++  const original = proto.audioPayload;
++  const audioPayload = function (frame) {
++    if (!this.decoder || !isFullLengthSealed(frame)) return original.call(this, frame);
++    const mediaKey = this.decoder.currentMediaKey;
++    if (!mediaKey) return undefined;
++    return openFullLengthSealed(frame, mediaKey) ?? original.call(this, frame);
++  };
++  audioPayload.sealedAudioFix = true;
++  proto.audioPayload = audioPayload;
++}
+diff --git a/test/sealed-audio.test.mjs b/test/sealed-audio.test.mjs
+new file mode 100644
+index 0000000..c16c98a
+--- /dev/null
++++ b/test/sealed-audio.test.mjs
+@@ -0,0 +1,43 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { createCipheriv, randomBytes } from "node:crypto";
++import { LiveStream } from "@mega-yfue/eufy-sdk";
++import { installSealedAudioFix } from "../src/sealed-audio.mjs";
++
++installSealedAudioFix(LiveStream);
++const payload = (stream, frame) => LiveStream.prototype.audioPayload.call(stream, frame);
++
++const ADTS = Buffer.concat([Buffer.from("fff160404000fc", "hex"), randomBytes(40)]); // AAC-LC 16 kHz mono
++const header = (len) => {
++  const h = Buffer.alloc(16);
++  h.writeUInt32LE(len, 0); // h[5] = 0: aac-lc
++  return h;
++};
++/** A frame sealed as the C220 sends it: the first word counts tag, nonce and ciphertext. */
++function c220Frame(key, plain = ADTS) {
++  const nonce = randomBytes(12);
++  const c = createCipheriv("aes-256-gcm", key, nonce);
++  c.setAAD(Buffer.from("eufy security"));
++  const ct = Buffer.concat([c.update(plain), c.final()]);
++  return Buffer.concat([header(16 + 12 + ct.length), c.getAuthTag(), nonce, ct]);
++}
++
++test("a C220 sealed frame opens under the stream's media key", () => {
++  const key = randomBytes(32);
++  assert.deepEqual(payload({ decoder: { currentMediaKey: key } }, c220Frame(key)), ADTS);
++});
++
++test("before a keyframe gave a key it is dropped, and under another key the SDK's answer stays", () => {
++  const key = randomBytes(32);
++  const frame = c220Frame(key);
++  assert.equal(payload({ decoder: { currentMediaKey: undefined } }, frame), undefined);
++  assert.deepEqual(payload({ decoder: { currentMediaKey: randomBytes(32) } }, frame), frame.subarray(16));
++});
++
++test("plain ADTS and streams without a decoder are left to the SDK", () => {
++  const plain = Buffer.concat([header(ADTS.length), ADTS]);
++  assert.deepEqual(payload({ decoder: { currentMediaKey: randomBytes(32) } }, plain), ADTS);
++  const key = randomBytes(32);
++  const frame = c220Frame(key);
++  assert.deepEqual(payload({}, frame), frame.subarray(16));
++});

@@ -2,6 +2,9 @@
 
 What changed and when. Newest first; the details are in `git log`.
 
+- **2026-12-28** 0.11.0-audio.2: a new twelfth patch opens the Indoor Cam C220's sealed live audio, which eufy-sdk
+  0.7.0 and later passed on as ciphertext (official issue #307). 0.11.0-audio.1 was installed and taken back the
+  same day for lacking that sound.
 - **2026-12-28** 0.11.0-audio.1: rebuilt on the official app 0.11.0 (bridge 0.10.0), skipping 0.10.0, which drained
   battery cameras. Its go2rtc 1.11.0 fixes the audio stamping, so the twelfth patch is dropped; the other eleven
   were ported to the official bridge's split HTTP routes.
