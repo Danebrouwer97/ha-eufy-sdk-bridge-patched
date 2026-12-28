@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.0-audio.2
+
+- **Live sound from the Indoor Cam C220 again** (twelfth patch, `src/sealed-audio.mjs`). Since eufy-sdk 0.7.0
+  (official app 0.10.0) its live audio frames are sealed (AES-256-GCM under the stream's media key), but their
+  length field also counts the seal's tag and nonce, so eufy-sdk didn't open them and passed ciphertext on as
+  AAC; the official bridge then answers 404 for its `/audio` (official issue #307). The bridge now opens such
+  a frame in that layout. 649 bridge tests pass (86 from the patches, five skip).
+
 ## 0.11.0-audio.1
 
 - Rebuilt on the official eufy-sdk bridge app 0.11.0 (bridge 0.10.0, eufy-sdk 0.8.0), skipping 0.10.0: that one kept
